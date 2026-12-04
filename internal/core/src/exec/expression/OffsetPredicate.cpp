@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "exec/expression/Expr.h"
+#include "log/Log.h"
 
 namespace milvus::exec {
 namespace {
@@ -153,69 +154,107 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
         return std::nullopt;
     }
 
-    Worker worker(*this);
-    std::vector<const SegmentExpr*> sources;
-    if (!CollectSegmentSources(worker.root.get(), sources)) {
+    try {
+        Worker worker(*this);
+        static std::atomic<uint64_t> sample_nonce{1};
+        const uint64_t nonce =
+            sample_nonce.fetch_add(1, std::memory_order_relaxed) *
+            0x9e3779b97f4a7c15ULL;
+        const uint64_t seed =
+            static_cast<uint64_t>(segment->get_segment_id()) ^
+            query_->get_query_timestamp() ^
+            static_cast<uint64_t>(
+                std::hash<std::string>{}(query_->query_id())) ^
+            nonce;
+        std::mt19937_64 random(seed);
+
+        int64_t sample_first = 0;
+        int64_t sample_span = active;
+        const char* sample_mode = "uniform_segment";
+
+        std::vector<const SegmentExpr*> sources;
+        if (CollectSegmentSources(worker.root.get(), sources)) {
+            const auto num_chunks = sources.front()->NumSamplingChunks(active);
+            if (num_chunks > 0) {
+                const auto chunk = std::uniform_int_distribution<int64_t>(
+                    0, num_chunks - 1)(random);
+                const auto [first, rows] =
+                    sources.front()->GetSamplingChunkSpan(chunk, active);
+                if (first >= 0 && rows > 0) {
+                    bool all_fit = true;
+                    for (size_t i = 1; i < sources.size(); ++i) {
+                        if (!sources[i]->SpanFitsSingleChunk(first, rows)) {
+                            all_fit = false;
+                            break;
+                        }
+                    }
+                    if (all_fit) {
+                        sample_first = first;
+                        sample_span = rows;
+                        sample_mode = "single_chunk";
+                    }
+                }
+            }
+        }
+
+        const auto count = std::min<int64_t>(
+            static_cast<int64_t>(requested_rows), sample_span);
+        worker.offsets.clear();
+        worker.offsets.reserve(static_cast<size_t>(count));
+        std::uniform_int_distribution<int64_t> choose(0, sample_span - 1);
+        while (static_cast<int64_t>(worker.offsets.size()) < count) {
+            const auto offset =
+                static_cast<int32_t>(sample_first + choose(random));
+            if (std::find(worker.offsets.begin(),
+                          worker.offsets.end(),
+                          offset) == worker.offsets.end()) {
+                worker.offsets.push_back(offset);
+            }
+        }
+        std::sort(worker.offsets.begin(), worker.offsets.end());
+
+        EvalCtx eval(&worker.ctx, &worker.offsets);
+        VectorPtr result;
+        worker.root->Eval(eval, result);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+        AssertInfo(column != nullptr && column->IsBitmap() &&
+                       static_cast<int64_t>(column->size()) == count,
+                   "offset predicate sample must produce one boolean per row");
+        TargetBitmapView truth(column->GetRawData(), column->size());
+        TargetBitmapView valid(column->GetValidRawData(), column->size());
+        int64_t accepted = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            if (valid[i] && truth[i]) {
+                ++accepted;
+            }
+        }
+        const double ratio =
+            1.0 - static_cast<double>(accepted) / static_cast<double>(count);
+        LOG_DEBUG(
+            "[iterative_sample] segment_id={} mode={} active_rows={} "
+            "sample_rows={} accepted_rows={} sampled_filter_ratio={:.4f}",
+            segment->get_segment_id(),
+            sample_mode,
+            active,
+            count,
+            accepted,
+            ratio);
+        return ratio;
+    } catch (const std::exception& ex) {
+        LOG_DEBUG(
+            "[iterative_sample] segment_id={} active_rows={} skipped error={}",
+            segment->get_segment_id(),
+            active,
+            ex.what());
+        return std::nullopt;
+    } catch (...) {
+        LOG_DEBUG(
+            "[iterative_sample] segment_id={} active_rows={} skipped "
+            "unknown_error",
+            segment->get_segment_id(),
+            active);
         return std::nullopt;
     }
-    const auto num_chunks = sources.front()->NumSamplingChunks(active);
-    if (num_chunks <= 0) {
-        return std::nullopt;
-    }
-
-    static std::atomic<uint64_t> sample_nonce{1};
-    const uint64_t nonce =
-        sample_nonce.fetch_add(1, std::memory_order_relaxed) *
-        0x9e3779b97f4a7c15ULL;
-    const uint64_t seed =
-        static_cast<uint64_t>(segment->get_segment_id()) ^
-        query_->get_query_timestamp() ^
-        static_cast<uint64_t>(std::hash<std::string>{}(query_->query_id())) ^
-        nonce;
-    std::mt19937_64 random(seed);
-    const auto chunk =
-        std::uniform_int_distribution<int64_t>(0, num_chunks - 1)(random);
-    const auto [first, rows] =
-        sources.front()->GetSamplingChunkSpan(chunk, active);
-    if (first < 0 || rows <= 0) {
-        return std::nullopt;
-    }
-    for (size_t i = 1; i < sources.size(); ++i) {
-        if (!sources[i]->SpanFitsSingleChunk(first, rows)) {
-            return std::nullopt;
-        }
-    }
-
-    const auto count =
-        std::min<int64_t>(static_cast<int64_t>(requested_rows), rows);
-    worker.offsets.clear();
-    worker.offsets.reserve(static_cast<size_t>(count));
-    std::uniform_int_distribution<int64_t> choose(0, rows - 1);
-    while (static_cast<int64_t>(worker.offsets.size()) < count) {
-        const auto offset = static_cast<int32_t>(first + choose(random));
-        if (std::find(worker.offsets.begin(), worker.offsets.end(), offset) ==
-            worker.offsets.end()) {
-            worker.offsets.push_back(offset);
-        }
-    }
-    std::sort(worker.offsets.begin(), worker.offsets.end());
-
-    EvalCtx eval(&worker.ctx, &worker.offsets);
-    VectorPtr result;
-    worker.root->Eval(eval, result);
-    auto column = std::dynamic_pointer_cast<ColumnVector>(result);
-    AssertInfo(column != nullptr && column->IsBitmap() &&
-                   static_cast<int64_t>(column->size()) == count,
-               "offset predicate sample must produce one boolean per row");
-    TargetBitmapView truth(column->GetRawData(), column->size());
-    TargetBitmapView valid(column->GetValidRawData(), column->size());
-    int64_t accepted = 0;
-    for (int64_t i = 0; i < count; ++i) {
-        if (valid[i] && truth[i]) {
-            ++accepted;
-        }
-    }
-    return 1.0 - static_cast<double>(accepted) / static_cast<double>(count);
 }
 
 void

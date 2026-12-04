@@ -31,6 +31,7 @@
 #include "exec/expression/ExprCache.h"
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "plan/PlanNode.h"
 #include "prometheus/histogram.h"
@@ -102,6 +103,7 @@ PhyFilterBitsNode::PhyFilterBitsNode(
     const auto* placeholders = query_context_->get_placeholder_group();
     const auto& info = query_context_->get_search_info();
     if (placeholders != nullptr && info.inner_iterative_filter) {
+        const auto seg_id = query_context_->get_segment()->get_segment_id();
         const bool is_explicit_hint = (info.auto_iterative_sample_rows <= 0);
         const auto schema = query_context_->get_read_schema();
         const auto vec_type = (*schema)[info.field_id_].get_data_type();
@@ -129,6 +131,11 @@ PhyFilterBitsNode::PhyFilterBitsNode(
             auto pred = std::make_shared<OffsetPredicate>(filter->filter(),
                                                           query_context_);
             if (is_explicit_hint) {
+                LOG_DEBUG(
+                    "[iterative_decision] segment_id={} active_rows={} "
+                    "mode=explicit_inner_iterative decision=iterative",
+                    seg_id,
+                    need_process_rows_);
                 query_context_->offset_predicate = std::move(pred);
                 return;
             }
@@ -138,11 +145,45 @@ PhyFilterBitsNode::PhyFilterBitsNode(
                 const double multiplier =
                     SegcoreEvaluateIterativeMultiplier(*sampled_ratio);
                 if (multiplier > 0.0) {
+                    LOG_DEBUG(
+                        "[iterative_decision] segment_id={} active_rows={} "
+                        "sample_rows={} sampled_filter_ratio={:.4f} "
+                        "decision=iterative search_multiplier={:.4f}",
+                        seg_id,
+                        need_process_rows_,
+                        info.auto_iterative_sample_rows,
+                        *sampled_ratio,
+                        multiplier);
                     query_context_->deferred_search_multiplier = multiplier;
                     query_context_->offset_predicate = std::move(pred);
                     return;
                 }
+                LOG_DEBUG(
+                    "[iterative_decision] segment_id={} active_rows={} "
+                    "sample_rows={} sampled_filter_ratio={:.4f} "
+                    "decision=fallback_pre reason=above_max_filter_ratio",
+                    seg_id,
+                    need_process_rows_,
+                    info.auto_iterative_sample_rows,
+                    *sampled_ratio);
+            } else {
+                LOG_DEBUG(
+                    "[iterative_decision] segment_id={} active_rows={} "
+                    "sample_rows={} decision=fallback_pre "
+                    "reason=sample_unavailable",
+                    seg_id,
+                    need_process_rows_,
+                    info.auto_iterative_sample_rows);
             }
+        } else {
+            LOG_DEBUG(
+                "[iterative_decision] segment_id={} seg_type={} "
+                "active_rows={} explicit_hint={} decision=fallback_pre "
+                "reason=unsupported_segment_or_expr",
+                seg_id,
+                static_cast<int>(query_context_->get_segment()->type()),
+                need_process_rows_,
+                is_explicit_hint);
         }
         if (is_explicit_hint && need_process_rows_ > 0) {
             ThrowInfo(ErrorCode::InvalidParameter,

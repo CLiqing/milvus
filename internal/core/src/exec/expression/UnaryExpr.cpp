@@ -1535,7 +1535,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImpl(EvalCtx& context) {
                 fmt::format("match query does not support iterative filter"));
         }
         return ExecTextMatch();
-    } else if (CanUseNgramIndex()) {
+    } else if (!has_offset_input_ && CanUseNgramIndex()) {
         auto res = ExecNgramMatch(context);
         // If nullopt is returned, it means the query cannot be
         // optimized by ngram index. Forward it to the normal path.

@@ -35,6 +35,7 @@
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/Utils.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "query/Utils.h"
 #include "opentelemetry/trace/span.h"
@@ -214,9 +215,18 @@ PhyVectorSearchNode::GetOutput() {
                 if (sp.contains(key) && sp[key].is_number_integer()) {
                     const auto base = sp[key].get<int64_t>();
                     if (base > 0) {
-                        sp[key] = static_cast<int64_t>(std::ceil(
+                        const auto scaled = static_cast<int64_t>(std::ceil(
                             static_cast<double>(base) *
                             query_context_->deferred_search_multiplier));
+                        sp[key] = scaled;
+                        LOG_DEBUG(
+                            "[iterative_search] segment_id={} key={} "
+                            "base_width={} scaled_width={} multiplier={:.4f}",
+                            segment_->get_segment_id(),
+                            key,
+                            base,
+                            scaled,
+                            query_context_->deferred_search_multiplier);
                     }
                 }
             }
