@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -41,7 +42,7 @@ const (
 // Two-Stage Search runs. When iterative deferred filtering is selected,
 // skipTwoStage is true so Stage 1 full-segment pre-filtering is bypassed.
 func ResolveSearchFilterStrategy(
-	_ context.Context,
+	ctx context.Context,
 	req *querypb.SearchRequest,
 	queryHook QueryHook,
 	indexType string,
@@ -72,6 +73,12 @@ func ResolveSearchFilterStrategy(
 
 	explicitHint := extractExplicitHint(queryInfo, params)
 	if explicitHint == innerIterativeHint {
+		mlog.Debug(ctx, "[iterative_route] explicit inner-iterative hint admitted",
+			mlog.Int64("collection", req.GetReq().GetCollectionID()),
+			mlog.String("indexType", indexType),
+			mlog.Bool("hasPredicates", anns.GetPredicates() != nil),
+			mlog.Bool("skipTwoStage", true),
+		)
 		needUpdate := hadInternal
 		if queryInfo.GetHints() != innerIterativeHint {
 			queryInfo.Hints = innerIterativeHint
@@ -85,15 +92,15 @@ func ResolveSearchFilterStrategy(
 
 	var autoIterative bool
 	var sampleRows int32
+	effectiveIndexType := indexType
+	_, isRange := params[searchRadiusKey]
 	if queryHook != nil && paramtable.Get().AutoIndexConfig.Enable.GetAsBool() && anns.GetPredicates() != nil {
 		if policyHook, ok := queryHook.(extension.IterativeFilterQueryHook); ok {
-			effectiveIndexType := indexType
 			if effectiveIndexType == "" || effectiveIndexType == common.AutoIndexName {
 				if configured := paramtable.Get().AutoIndexConfig.IndexType.GetValue(); configured != "" {
 					effectiveIndexType = configured
 				}
 			}
-			_, isRange := params[searchRadiusKey]
 			autoIterative, sampleRows = policyHook.ShouldUseAutoIterative(extension.FilterStrategyInput{
 				IndexType:        effectiveIndexType,
 				ExplicitHint:     explicitHint,
@@ -102,6 +109,18 @@ func ResolveSearchFilterStrategy(
 				Anns:             anns,
 			})
 		}
+	}
+	if anns.GetPredicates() != nil || explicitHint != "" {
+		mlog.Debug(ctx, "[iterative_route] evaluated auto-iterative strategy",
+			mlog.Int64("collection", req.GetReq().GetCollectionID()),
+			mlog.String("indexType", indexType),
+			mlog.String("effectiveIndexType", effectiveIndexType),
+			mlog.String("explicitHint", explicitHint),
+			mlog.Bool("isRange", isRange),
+			mlog.Bool("autoIterative", autoIterative),
+			mlog.Int32("sampleRows", sampleRows),
+			mlog.Bool("skipTwoStage", autoIterative),
+		)
 	}
 
 	if autoIterative {

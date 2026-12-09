@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "exec/expression/Expr.h"
+#include "log/Log.h"
 
 namespace milvus::exec {
 namespace {
@@ -197,15 +198,36 @@ OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
         active > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
         return nullptr;
     }
+    const auto seg_id = segment->get_segment_id();
     auto worker = std::make_unique<Worker>(*this);
     if (worker->root == nullptr || !worker->root->SupportOffsetInput()) {
+        LOG_DEBUG(
+            "[iterative_sample] segment_id={} active_rows={} "
+            "require_heavy_scan={} decision=rejected "
+            "reason=offset_input_unsupported",
+            seg_id,
+            active,
+            require_heavy_scan);
         return nullptr;
     }
     bool has_heavy_leaf = false;
     if (!InspectOffsetPredicateTree(worker->root.get(), &has_heavy_leaf)) {
+        LOG_DEBUG(
+            "[iterative_sample] segment_id={} active_rows={} "
+            "require_heavy_scan={} decision=rejected "
+            "reason=cannot_eval_by_offsets",
+            seg_id,
+            active,
+            require_heavy_scan);
         return nullptr;
     }
     if (require_heavy_scan && !has_heavy_leaf) {
+        LOG_DEBUG(
+            "[iterative_sample] segment_id={} active_rows={} "
+            "require_heavy_scan={} decision=rejected reason=no_heavy_leaf",
+            seg_id,
+            active,
+            require_heavy_scan);
         return nullptr;
     }
     worker->FinalizeForOffsetEval();
@@ -271,6 +293,14 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
     }
     const double ratio =
         1.0 - static_cast<double>(accepted) / static_cast<double>(count);
+    LOG_DEBUG(
+        "[iterative_sample] segment_id={} active_rows={} sample_rows={} "
+        "accepted_rows={} sampled_filter_ratio={:.4f}",
+        query_->get_segment() ? query_->get_segment()->get_segment_id() : -1,
+        active,
+        count,
+        accepted,
+        ratio);
     {
         std::lock_guard lock(mutex_);
         if (prebuilt_worker_ == nullptr) {

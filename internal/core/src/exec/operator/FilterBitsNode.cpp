@@ -31,6 +31,7 @@
 #include "exec/expression/ExprCache.h"
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "plan/PlanNode.h"
 #include "prometheus/histogram.h"
@@ -188,46 +189,111 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         }
     };
 
+    const auto seg_id = query_context_->get_segment()->get_segment_id();
     if (preconditions_ok) {
         auto pred =
             std::make_shared<OffsetPredicate>(filter_expr_, query_context_);
         std::string vec_index_type;
         bool vec_refine_enabled = false;
         if (is_explicit_hint) {
-            if (pred->IsAdmissibleForExplicitIterative() &&
+            const bool pred_ok = pred->IsAdmissibleForExplicitIterative();
+            const bool vec_ok =
+                pred_ok &&
                 query_context_->get_segment()->SupportsFilterStrategy(
                     query_context_->get_op_context(),
                     info.field_id_,
                     knowhere::FilterStrategy::Iterative,
                     &vec_index_type,
-                    &vec_refine_enabled)) {
+                    &vec_refine_enabled);
+            if (vec_ok) {
+                LOG_DEBUG(
+                    "[iterative_decision] segment_id={} active_rows={} "
+                    "mode=explicit decision=iterative vec_index={} "
+                    "refine_enabled={}",
+                    seg_id,
+                    need_process_rows_,
+                    vec_index_type,
+                    vec_refine_enabled);
                 commit_deferred(std::move(pred),
                                 0.0,
                                 std::move(vec_index_type),
                                 vec_refine_enabled);
                 return;
             }
+            LOG_DEBUG(
+                "[iterative_decision] segment_id={} active_rows={} "
+                "mode=explicit decision=fallback_pre reason={}",
+                seg_id,
+                need_process_rows_,
+                pred_ok ? "vec_index_unsupported"
+                        : "predicate_not_offset_evaluable");
         } else {
             const auto sampled_ratio =
                 pred->SampleFilterRatio(info.auto_iterative_sample_rows);
             if (sampled_ratio.has_value()) {
                 const double multiplier =
                     SegcoreEvaluateIterativeMultiplier(*sampled_ratio);
-                if (multiplier > 0.0 &&
-                    query_context_->get_segment()->SupportsFilterStrategy(
-                        query_context_->get_op_context(),
-                        info.field_id_,
-                        knowhere::FilterStrategy::Iterative,
-                        &vec_index_type,
-                        &vec_refine_enabled)) {
-                    commit_deferred(std::move(pred),
-                                    multiplier,
-                                    std::move(vec_index_type),
-                                    vec_refine_enabled);
-                    return;
+                if (multiplier > 0.0) {
+                    if (query_context_->get_segment()->SupportsFilterStrategy(
+                            query_context_->get_op_context(),
+                            info.field_id_,
+                            knowhere::FilterStrategy::Iterative,
+                            &vec_index_type,
+                            &vec_refine_enabled)) {
+                        LOG_DEBUG(
+                            "[iterative_decision] segment_id={} active_rows={} "
+                            "sample_rows={} sampled_filter_ratio={:.4f} "
+                            "decision=iterative search_multiplier={:.4f} "
+                            "vec_index={} refine_enabled={}",
+                            seg_id,
+                            need_process_rows_,
+                            info.auto_iterative_sample_rows,
+                            *sampled_ratio,
+                            multiplier,
+                            vec_index_type,
+                            vec_refine_enabled);
+                        commit_deferred(std::move(pred),
+                                        multiplier,
+                                        std::move(vec_index_type),
+                                        vec_refine_enabled);
+                        return;
+                    }
+                    LOG_DEBUG(
+                        "[iterative_decision] segment_id={} active_rows={} "
+                        "sampled_filter_ratio={:.4f} decision=fallback_pre "
+                        "reason=vec_index_unsupported",
+                        seg_id,
+                        need_process_rows_,
+                        *sampled_ratio);
+                } else {
+                    LOG_DEBUG(
+                        "[iterative_decision] segment_id={} active_rows={} "
+                        "sample_rows={} sampled_filter_ratio={:.4f} "
+                        "decision=fallback_pre reason=above_max_filter_ratio",
+                        seg_id,
+                        need_process_rows_,
+                        info.auto_iterative_sample_rows,
+                        *sampled_ratio);
                 }
+            } else {
+                LOG_DEBUG(
+                    "[iterative_decision] segment_id={} active_rows={} "
+                    "sample_rows={} decision=fallback_pre "
+                    "reason=sample_unavailable",
+                    seg_id,
+                    need_process_rows_,
+                    info.auto_iterative_sample_rows);
             }
         }
+    } else {
+        LOG_DEBUG(
+            "[iterative_decision] segment_id={} seg_type={} active_rows={} "
+            "explicit_hint={} decision=fallback_pre "
+            "reason=preconditions_failed",
+            seg_id,
+            static_cast<int>(query_context_->get_segment()->type()),
+            need_process_rows_,
+            is_explicit_hint);
     }
 
     // Smoothly fall back to normal pre-filtering on segments whose physical

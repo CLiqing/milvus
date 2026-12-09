@@ -37,6 +37,7 @@
 #include "exec/operator/Utils.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "knowhere/comp/index_param.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "query/Utils.h"
 #include "opentelemetry/trace/span.h"
@@ -216,6 +217,7 @@ PhyVectorSearchNode::GetOutput() {
         // Iterative multiplies the exploration beam width (ef / search_list)
         // by x, so the two factors stack multiplicatively (beam = x * max(ef0, R))
         // while preserving Cardinal's rank-R distance pruning threshold.
+        const int64_t orig_topk = search_info_.topk_;
         int64_t effective_topk = search_info_.topk_;
         if (search_info_.global_refine_enable_ &&
             query_context_->deferred_vector_refine_enabled) {
@@ -245,7 +247,21 @@ PhyVectorSearchNode::GetOutput() {
                     scaled_any = true;
                     if (sp[key].is_number_integer() &&
                         sp[key].get<int64_t>() > 0) {
-                        sp[key] = scale(sp[key].get<int64_t>());
+                        const auto base_w = sp[key].get<int64_t>();
+                        const auto scaled_w = scale(base_w);
+                        sp[key] = scaled_w;
+                        LOG_DEBUG(
+                            "[iterative_search] segment_id={} orig_topk={} "
+                            "effective_topk={} global_refine={} key={} "
+                            "base_width={} scaled_width={} multiplier={:.4f}",
+                            segment_->get_segment_id(),
+                            orig_topk,
+                            effective_topk,
+                            search_info_.global_refine_enable_,
+                            key,
+                            base_w,
+                            scaled_w,
+                            mult);
                     }
                 }
             }
@@ -253,10 +269,30 @@ PhyVectorSearchNode::GetOutput() {
                 const auto base = std::max<int64_t>(effective_topk, 16);
                 const auto& idx_type =
                     query_context_->deferred_vector_index_type;
+                const char* injected_key = nullptr;
+                int64_t scaled_w = 0;
                 if (idx_type == knowhere::IndexEnum::INDEX_HNSW) {
-                    sp["ef"] = scale(base);
+                    injected_key = "ef";
+                    scaled_w = scale(base);
+                    sp["ef"] = scaled_w;
                 } else if (idx_type == knowhere::IndexEnum::INDEX_DISKANN) {
-                    sp["search_list"] = scale(base);
+                    injected_key = "search_list";
+                    scaled_w = scale(base);
+                    sp["search_list"] = scaled_w;
+                }
+                if (injected_key != nullptr) {
+                    LOG_DEBUG(
+                        "[iterative_search] segment_id={} orig_topk={} "
+                        "effective_topk={} global_refine={} key={}(default) "
+                        "base_width={} scaled_width={} multiplier={:.4f}",
+                        segment_->get_segment_id(),
+                        orig_topk,
+                        effective_topk,
+                        search_info_.global_refine_enable_,
+                        injected_key,
+                        base,
+                        scaled_w,
+                        mult);
                 }
             }
         } else if (effective_topk > 0) {
