@@ -364,7 +364,7 @@ func (mr *MilvusRoles) setupLogger() {
 
 	logutil.SetupLogger(&logConfig)
 
-	params.Watch(params.LogCfg.Level.Key, config.NewHandler("log.level", func(event *config.Event) {
+	params.Watch(params.LogCfg.Level.Key, config.NewHandler("roles.log.level", func(event *config.Event) {
 		if !event.HasUpdated || event.EventType == config.DeleteType {
 			return
 		}

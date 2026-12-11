@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 
 #include "exec/QueryContext.h"
 #include "expr/ITypeExpr.h"
@@ -45,11 +46,13 @@ class OffsetPredicate {
     bool
     IsAdmissibleForExplicitIterative() const;
 
-    // Verifies that all leaves support random row-offset evaluation AND at
-    // least one leaf is a heavy scan path (RawData or linear-scan ScalarIndex),
-    // then estimates segment filter ratio via stratified uniform sampling.
+    // Verifies that all leaves support random row-offset evaluation (and when
+    // require_heavy_scan is true, that at least one leaf is RawData or a
+    // linear-scan ScalarIndex), then estimates segment filter ratio via
+    // stratified uniform sampling.
     std::optional<double>
-    SampleFilterRatio(int32_t requested_rows) const;
+    SampleFilterRatio(int32_t requested_rows,
+                      bool require_heavy_scan = true) const;
 
     void
     RethrowIfFailed() const;
@@ -57,7 +60,8 @@ class OffsetPredicate {
  private:
     struct Worker;
     std::unique_ptr<Worker>
-    BuildValidatedWorker(bool require_heavy_scan) const;
+    BuildValidatedWorker(bool require_heavy_scan,
+                         std::string* out_exec_paths = nullptr) const;
     void
     CaptureFailure() const noexcept;
 

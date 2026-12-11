@@ -37,18 +37,46 @@ BindOffsetInputRecursive(Expr* expr) {
     }
 }
 
+const char*
+ExecPathName(ExprExecPath path, bool linear_index) {
+    switch (path) {
+        case ExprExecPath::RawData:
+            return "RawData";
+        case ExprExecPath::ScalarIndex:
+            return linear_index ? "ScalarIndex(Linear)" : "ScalarIndex";
+        case ExprExecPath::PkIndex:
+            return "PkIndex";
+        case ExprExecPath::TextIndex:
+            return "TextIndex";
+        case ExprExecPath::JsonStats:
+            return "JsonStats";
+    }
+    return "Unknown";
+}
+
 // Inspects an un-decorated physical expression tree BEFORE has_offset_input_
 // is bound (so NGRAM and other non-offset-capable indexes are still detected as
 // ScalarIndex rather than downgraded to RawData). Every leaf must be a
 // SegmentExpr supporting random offset evaluation; *has_heavy_leaf records
 // whether at least one leaf would execute as RawData or a linear-scan index.
 bool
-InspectOffsetPredicateTree(Expr* expr, bool* has_heavy_leaf) {
+InspectOffsetPredicateTree(Expr* expr,
+                           bool* has_heavy_leaf,
+                           std::string* exec_paths) {
     if (expr == nullptr) {
         return false;
     }
     if (const auto* seg_expr = dynamic_cast<const SegmentExpr*>(expr);
         seg_expr != nullptr) {
+        const auto path = seg_expr->GetExecPath();
+        const bool is_linear = (path == ExprExecPath::ScalarIndex &&
+                                seg_expr->IsLinearScanScalarIndexPath());
+        if (exec_paths != nullptr) {
+            if (!exec_paths->empty()) {
+                exec_paths->push_back('+');
+            }
+            exec_paths->append(ExecPathName(path, is_linear));
+        }
         if (!seg_expr->CanEvaluateByOffsets()) {
             return false;
         }
@@ -62,7 +90,8 @@ InspectOffsetPredicateTree(Expr* expr, bool* has_heavy_leaf) {
         return false;
     }
     for (const auto& child : children) {
-        if (!InspectOffsetPredicateTree(child.get(), has_heavy_leaf)) {
+        if (!InspectOffsetPredicateTree(
+                child.get(), has_heavy_leaf, exec_paths)) {
             return false;
         }
     }
@@ -188,7 +217,8 @@ OffsetPredicate::OffsetPredicate(expr::TypedExprPtr predicate,
 OffsetPredicate::~OffsetPredicate() = default;
 
 std::unique_ptr<OffsetPredicate::Worker>
-OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
+OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan,
+                                      std::string* out_exec_paths) const {
     if (query_ == nullptr) {
         return nullptr;
     }
@@ -211,23 +241,34 @@ OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
         return nullptr;
     }
     bool has_heavy_leaf = false;
-    if (!InspectOffsetPredicateTree(worker->root.get(), &has_heavy_leaf)) {
+    std::string exec_paths;
+    if (!InspectOffsetPredicateTree(
+            worker->root.get(), &has_heavy_leaf, &exec_paths)) {
+        if (out_exec_paths != nullptr) {
+            *out_exec_paths = exec_paths;
+        }
         LOG_DEBUG(
             "[iterative_sample] segment_id={} active_rows={} "
-            "require_heavy_scan={} decision=rejected "
+            "require_heavy_scan={} exec_paths={} decision=rejected "
             "reason=cannot_eval_by_offsets",
             seg_id,
             active,
-            require_heavy_scan);
+            require_heavy_scan,
+            exec_paths.empty() ? "none" : exec_paths);
         return nullptr;
+    }
+    if (out_exec_paths != nullptr) {
+        *out_exec_paths = exec_paths;
     }
     if (require_heavy_scan && !has_heavy_leaf) {
         LOG_DEBUG(
             "[iterative_sample] segment_id={} active_rows={} "
-            "require_heavy_scan={} decision=rejected reason=no_heavy_leaf",
+            "require_heavy_scan={} exec_paths={} decision=rejected "
+            "reason=no_heavy_leaf",
             seg_id,
             active,
-            require_heavy_scan);
+            require_heavy_scan,
+            exec_paths.empty() ? "none" : exec_paths);
         return nullptr;
     }
     worker->FinalizeForOffsetEval();
@@ -252,12 +293,14 @@ OffsetPredicate::IsAdmissibleForExplicitIterative() const {
 }
 
 std::optional<double>
-OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
+OffsetPredicate::SampleFilterRatio(int32_t requested_rows,
+                                   bool require_heavy_scan) const {
     if (requested_rows <= 0 || query_ == nullptr) {
         return std::nullopt;
     }
     checkCancellation(query_);
-    auto worker = BuildValidatedWorker(/*require_heavy_scan=*/true);
+    std::string exec_paths;
+    auto worker = BuildValidatedWorker(require_heavy_scan, &exec_paths);
     if (worker == nullptr) {
         return std::nullopt;
     }
@@ -295,12 +338,13 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
         1.0 - static_cast<double>(accepted) / static_cast<double>(count);
     LOG_DEBUG(
         "[iterative_sample] segment_id={} active_rows={} sample_rows={} "
-        "accepted_rows={} sampled_filter_ratio={:.4f}",
+        "accepted_rows={} sampled_filter_ratio={:.4f} exec_paths={}",
         query_->get_segment() ? query_->get_segment()->get_segment_id() : -1,
         active,
         count,
         accepted,
-        ratio);
+        ratio,
+        exec_paths.empty() ? "none" : exec_paths);
     {
         std::lock_guard lock(mutex_);
         if (prebuilt_worker_ == nullptr) {

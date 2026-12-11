@@ -196,7 +196,13 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         std::string vec_index_type;
         bool vec_refine_enabled = false;
         if (is_explicit_hint) {
-            const bool pred_ok = pred->IsAdmissibleForExplicitIterative();
+            const int32_t exp_sample_rows =
+                info.auto_iterative_sample_rows > 0
+                    ? info.auto_iterative_sample_rows
+                    : 24;
+            const auto sampled_ratio = pred->SampleFilterRatio(
+                exp_sample_rows, /*require_heavy_scan=*/false);
+            const bool pred_ok = sampled_ratio.has_value();
             const bool vec_ok =
                 pred_ok &&
                 query_context_->get_segment()->SupportsFilterStrategy(
@@ -206,16 +212,29 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                     &vec_index_type,
                     &vec_refine_enabled);
             if (vec_ok) {
+                double explicit_mult =
+                    SegcoreEvaluateIterativeMultiplier(*sampled_ratio);
+                if (explicit_mult <= 0.0) {
+                    const double pass_ratio = 1.0 - *sampled_ratio;
+                    explicit_mult =
+                        pass_ratio <= 0.0
+                            ? 4.0
+                            : std::clamp(1.0 / pass_ratio, 1.0, 4.0);
+                }
                 LOG_DEBUG(
                     "[iterative_decision] segment_id={} active_rows={} "
-                    "mode=explicit decision=iterative vec_index={} "
-                    "refine_enabled={}",
+                    "sample_rows={} sampled_filter_ratio={:.4f} "
+                    "mode=explicit decision=iterative search_multiplier={:.4f} "
+                    "vec_index={} refine_enabled={}",
                     seg_id,
                     need_process_rows_,
+                    exp_sample_rows,
+                    *sampled_ratio,
+                    explicit_mult,
                     vec_index_type,
                     vec_refine_enabled);
                 commit_deferred(std::move(pred),
-                                0.0,
+                                explicit_mult,
                                 std::move(vec_index_type),
                                 vec_refine_enabled);
                 return;
