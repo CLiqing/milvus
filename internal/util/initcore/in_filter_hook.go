@@ -57,7 +57,7 @@ func milvusDecideSegmentInFilter(filterRatio C.double, segmentRows C.int64_t, to
 	}()
 	hook := optimizers.ActiveInFilterHook()
 	if hook == nil {
-		return false
+		return C.bool(optimizers.EvaluateBuiltinSegmentInFilter(float64(filterRatio)))
 	}
 	return C.bool(hook.DecideSegmentInFilter(extension.SegmentInFilterInput{
 		SampledFilterRatio: float64(filterRatio),

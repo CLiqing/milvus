@@ -67,4 +67,17 @@ func TestMilvusDecideSegmentInFilterSafety(t *testing.T) {
 		fn: func(extension.SegmentInFilterInput) bool { panic("boom") },
 	})
 	assert.False(t, bool(milvusDecideSegmentInFilter(0.5, 2000000, 100, false)))
+
+	// When no external hook is registered (open-source default), built-in 0.70 threshold applies.
+	oldBuiltin := pt.QueryNodeCfg.BuiltinInFilterEnable.GetValue()
+	oldRatio := pt.QueryNodeCfg.BuiltinInFilterMaxRatio.GetValue()
+	t.Cleanup(func() {
+		_ = pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, oldBuiltin)
+		_ = pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, oldRatio)
+	})
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, "true"))
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, "0.70"))
+	optimizers.SetActiveInFilterHookForTest(nil)
+	assert.True(t, bool(milvusDecideSegmentInFilter(0.65, 1000000, 10, false)))
+	assert.False(t, bool(milvusDecideSegmentInFilter(0.75, 1000000, 10, false)))
 }

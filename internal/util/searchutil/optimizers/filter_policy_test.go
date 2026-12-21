@@ -271,3 +271,125 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		assert.Nil(t, ActiveInFilterHook())
 	})
 }
+
+func TestBuiltinOssDefaultInFilterTriggerAndThreshold(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	SetActiveInFilterHookForTest(nil)
+	t.Cleanup(func() { SetActiveInFilterHookForTest(nil) })
+
+	oldAutoIndex := pt.AutoIndexConfig.Enable.GetValue()
+	oldAutoFilter := pt.AutoIndexConfig.AutoFilterStrategyEnable.GetValue()
+	oldBuiltinEnable := pt.QueryNodeCfg.BuiltinInFilterEnable.GetValue()
+	oldBuiltinMaxRatio := pt.QueryNodeCfg.BuiltinInFilterMaxRatio.GetValue()
+	t.Cleanup(func() {
+		_ = pt.Save(pt.AutoIndexConfig.Enable.Key, oldAutoIndex)
+		_ = pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, oldAutoFilter)
+		_ = pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, oldBuiltinEnable)
+		_ = pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, oldBuiltinMaxRatio)
+	})
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "false"))
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, "false"))
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, "true"))
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, "0.70"))
+
+	likeLeaf := func(fid int64, op planpb.OpType, pattern string) *planpb.Expr {
+		return &planpb.Expr{
+			Expr: &planpb.Expr_UnaryRangeExpr{
+				UnaryRangeExpr: &planpb.UnaryRangeExpr{
+					ColumnInfo: &planpb.ColumnInfo{FieldId: fid, DataType: schemapb.DataType_VarChar},
+					Op:         op,
+					Value:      &planpb.GenericValue{Val: &planpb.GenericValue_StringVal{StringVal: pattern}},
+				},
+			},
+		}
+	}
+	intLeaf := &planpb.Expr{
+		Expr: &planpb.Expr_UnaryRangeExpr{
+			UnaryRangeExpr: &planpb.UnaryRangeExpr{
+				ColumnInfo: &planpb.ColumnInfo{FieldId: 105, DataType: schemapb.DataType_Int64},
+				Op:         planpb.OpType_LessThan,
+			},
+		},
+	}
+	compositeExpr := &planpb.Expr{
+		Expr: &planpb.Expr_BinaryExpr{
+			BinaryExpr: &planpb.BinaryExpr{
+				Op:    planpb.BinaryExpr_LogicalAnd,
+				Left:  likeLeaf(102, planpb.OpType_InnerMatch, "%needle%"),
+				Right: intLeaf,
+			},
+		},
+	}
+
+	// 1. Single & composite non-prefix VarChar LIKE on HNSW / HNSW_SQ triggers __auto_in_filter on default empty hint
+	for _, tc := range []struct {
+		name      string
+		indexType string
+		expr      *planpb.Expr
+		scalarIdx map[int64][]string
+		want      bool
+	}{
+		{"single_inner_match_raw", "HNSW", likeLeaf(102, planpb.OpType_InnerMatch, "%abc%"), nil, true},
+		{"single_postfix_match_stlsort", "HNSW_SQ", likeLeaf(102, planpb.OpType_PostfixMatch, "%abc"), map[int64][]string{102: {"STL_SORT"}}, true},
+		{"prefixless_multi_wildcard_match", "HNSW_PRQ", likeLeaf(102, planpb.OpType_Match, "%abc%def"), nil, true},
+		{"leading_underscore_match", "HNSW_RABITQ", likeLeaf(102, planpb.OpType_Match, "_abc%"), nil, true},
+		{"composite_like_and_int64", "HNSW", compositeExpr, map[int64][]string{102: {"TRIE"}, 105: {"STL_SORT"}}, true},
+		{"negated_like", "HNSW", &planpb.Expr{Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{Op: planpb.UnaryExpr_Not, Child: likeLeaf(102, planpb.OpType_InnerMatch, "%abc%")}}}, nil, true},
+		{"fixed_prefix_match_excluded", "HNSW", likeLeaf(102, planpb.OpType_Match, "abc%def"), nil, false},
+		{"prefix_match_excluded", "HNSW", likeLeaf(102, planpb.OpType_PrefixMatch, "abc%"), nil, false},
+		{"ngram_index_excluded", "HNSW", likeLeaf(102, planpb.OpType_InnerMatch, "%abc%"), map[int64][]string{102: {"NGRAM"}}, false},
+		{"fmindex_excluded", "HNSW", likeLeaf(102, planpb.OpType_InnerMatch, "%abc%"), map[int64][]string{102: {"FMINDEX"}}, false},
+		{"pure_numeric_excluded", "HNSW", intLeaf, nil, false},
+		{"ivf_flat_excluded", "IVF_FLAT", likeLeaf(102, planpb.OpType_InnerMatch, "%abc%"), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				Predicates: tc.expr,
+				QueryInfo:  &planpb.QueryInfo{Topk: 20, GroupByFieldId: -1, SearchParams: `{"ef":64}`},
+			})
+			var scalarFn func(int64) []string
+			if tc.scalarIdx != nil {
+				scalarFn = func(fid int64) []string { return tc.scalarIdx[fid] }
+			}
+			got, err := ResolveSearchFilterStrategy(context.Background(), req, nil, tc.indexType, scalarFn)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+
+			var outPlan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &outPlan))
+			if tc.want {
+				assert.Contains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), `"__auto_in_filter":true`)
+			} else {
+				assert.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoInFilterKey)
+			}
+		})
+	}
+
+	// 2. Explicit "disable" hint overrides built-in open-source default trigger
+	disableReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+		VectorType: planpb.VectorType_FloatVector,
+		FieldId:    101,
+		Predicates: compositeExpr,
+		QueryInfo:  &planpb.QueryInfo{Topk: 20, GroupByFieldId: -1, Hints: "disable", SearchParams: `{"ef":64}`},
+	})
+	skipDisable, err := ResolveSearchFilterStrategy(context.Background(), disableReq, nil, "HNSW", nil)
+	require.NoError(t, err)
+	assert.False(t, skipDisable)
+
+	// 3. Built-in segment threshold defaults to 0.70 and responds to hot config updates
+	assert.True(t, EvaluateBuiltinSegmentInFilter(0.0))
+	assert.True(t, EvaluateBuiltinSegmentInFilter(0.50))
+	assert.True(t, EvaluateBuiltinSegmentInFilter(0.70))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(0.71))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(0.90))
+
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, "0.85"))
+	assert.True(t, EvaluateBuiltinSegmentInFilter(0.80))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(0.86))
+
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, "false"))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(0.20))
+}

@@ -5027,6 +5027,10 @@ type queryNodeConfig struct {
 	// delete snapshot optimization
 	EnableLatestDeleteSnapshotOptimization ParamItem `refreshable:"true"`
 
+	// built-in open-source In-Filter trigger (used when no external InFilterQueryHook is registered)
+	BuiltinInFilterEnable   ParamItem `refreshable:"true"`
+	BuiltinInFilterMaxRatio ParamItem `refreshable:"true"`
+
 	// expr cache
 	ExprResCacheEnabled                      ParamItem `refreshable:"true"`
 	ExprResCacheMode                         ParamItem `refreshable:"true"`
@@ -6722,6 +6726,24 @@ user-task-polling:
 		Export:       false,
 	}
 	p.EnableLatestDeleteSnapshotOptimization.Init(base.mgr)
+
+	p.BuiltinInFilterEnable = ParamItem{
+		Key:          "queryNode.segcore.builtinInFilter.enable",
+		Version:      "3.0.0",
+		DefaultValue: "true",
+		Doc:          "Enable built-in open-source In-Filter trigger for heavy non-prefix LIKE predicates when no external InFilterQueryHook is installed.",
+		Export:       true,
+	}
+	p.BuiltinInFilterEnable.Init(base.mgr)
+
+	p.BuiltinInFilterMaxRatio = ParamItem{
+		Key:          "queryNode.segcore.builtinInFilter.maxFilterRatio",
+		Version:      "3.0.0",
+		DefaultValue: "0.70",
+		Doc:          "Maximum sampled segment filter-out ratio [0, 1] allowed for built-in open-source In-Filter before falling back to Pre-Filter.",
+		Export:       true,
+	}
+	p.BuiltinInFilterMaxRatio.Init(base.mgr)
 
 	// expr cache
 	p.ExprResCacheEnabled = ParamItem{

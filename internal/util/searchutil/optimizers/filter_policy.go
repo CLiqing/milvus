@@ -19,9 +19,11 @@ package optimizers
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -32,11 +34,13 @@ import (
 )
 
 const (
-	searchHintsKey      = "hints"
-	searchRadiusKey     = "radius"
-	inFilterHint        = "in_filter"
-	iterativeFilterHint = "iterative_filter"
-	disableFilterHint   = "disable"
+	searchHintsKey                   = "hints"
+	searchRadiusKey                  = "radius"
+	inFilterHint                     = "in_filter"
+	iterativeFilterHint              = "iterative_filter"
+	disableFilterHint                = "disable"
+	defaultBuiltinInFilterSampleRows = int32(24)
+	defaultBuiltinInFilterMaxRatio   = 0.70
 )
 
 func isKnownFilterHint(h string) bool {
@@ -126,7 +130,21 @@ func ResolveSearchFilterStrategy(
 		return false, nil
 	}
 
-	// autoFilterStrategy.enable == false (default): follow explicit request hint.
+	// autoFilterStrategy.enable == false (default):
+	// 1) When an external InFilterQueryHook is installed (e.g. Cloud Kite), defer strictly
+	//    to the hook (keeping gray-rollout default on Pre unless explicit in_filter is set).
+	// 2) When no external hook is installed (pure open-source Milvus), enable built-in
+	//    Fusing In-Filter on default empty hint for heavy non-prefix VarChar/String LIKE
+	//    predicates (including composite expressions), while respecting explicit hints.
+	if policyHook == nil && explicitHint == "" && !isRange && anns.GetPredicates() != nil &&
+		paramtable.Get().QueryNodeCfg.BuiltinInFilterEnable.GetAsBool() &&
+		shouldUseBuiltinOssInFilter(effectiveIndexType, scalarIndexTypes, anns) {
+		if err := applyAutoInFilterParams(params, true, defaultBuiltinInFilterSampleRows); err != nil {
+			return false, err
+		}
+		return true, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
+	}
+
 	useInFilter := explicitHint == inFilterHint && !isRange && anns.GetPredicates() != nil
 	if policyHook != nil && anns.GetPredicates() != nil {
 		useInFilter, _ = policyHook.ShouldUseInFilter(extension.FilterStrategyInput{
@@ -153,6 +171,116 @@ func ResolveSearchFilterStrategy(
 		return false, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
 	}
 	return false, nil
+}
+
+// EvaluateBuiltinSegmentInFilter applies the built-in open-source segment-level
+// filter-ratio guard when no external InFilterQueryHook is registered.
+func EvaluateBuiltinSegmentInFilter(filterRatio float64) bool {
+	cfg := &paramtable.Get().QueryNodeCfg
+	if !cfg.BuiltinInFilterEnable.GetAsBool() {
+		return false
+	}
+	maxRatio := cfg.BuiltinInFilterMaxRatio.GetAsFloat()
+	if maxRatio < 0 || maxRatio > 1 {
+		maxRatio = defaultBuiltinInFilterMaxRatio
+	}
+	return filterRatio >= 0.0 && filterRatio <= maxRatio+1e-9
+}
+
+func shouldUseBuiltinOssInFilter(indexType string, scalarIndexTypes func(int64) []string, anns *planpb.VectorANNS) bool {
+	if anns == nil || anns.GetPredicates() == nil {
+		return false
+	}
+	switch anns.GetVectorType() {
+	case planpb.VectorType_FloatVector,
+		planpb.VectorType_Float16Vector,
+		planpb.VectorType_BFloat16Vector,
+		planpb.VectorType_Int8Vector:
+	default:
+		return false
+	}
+	if qi := anns.GetQueryInfo(); qi != nil {
+		if qi.GetGroupByFieldId() > 0 || len(qi.GetGroupByFieldIds()) > 0 ||
+			qi.GetSearchIteratorV2Info() != nil || qi.GetMaterializedViewInvolved() {
+			return false
+		}
+	}
+	if !isBuiltinHnswIndexType(indexType) {
+		return false
+	}
+	return hasBuiltinHeavyLikeExpr(anns.GetPredicates(), scalarIndexTypes)
+}
+
+func isBuiltinHnswIndexType(indexType string) bool {
+	switch strings.ToUpper(strings.TrimSpace(indexType)) {
+	case "", common.AutoIndexName, "HNSW", "HNSW_SQ", "HNSW_PQ", "HNSW_PRQ", "HNSW_RABITQ":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasBuiltinHeavyLikeExpr(expr *planpb.Expr, scalarIndexTypes func(int64) []string) bool {
+	if expr == nil {
+		return false
+	}
+	switch node := expr.GetExpr().(type) {
+	case *planpb.Expr_BinaryExpr:
+		be := node.BinaryExpr
+		if be == nil {
+			return false
+		}
+		if be.GetOp() != planpb.BinaryExpr_LogicalAnd && be.GetOp() != planpb.BinaryExpr_LogicalOr {
+			return false
+		}
+		return hasBuiltinHeavyLikeExpr(be.GetLeft(), scalarIndexTypes) ||
+			hasBuiltinHeavyLikeExpr(be.GetRight(), scalarIndexTypes)
+	case *planpb.Expr_UnaryExpr:
+		ue := node.UnaryExpr
+		if ue == nil || ue.GetOp() != planpb.UnaryExpr_Not {
+			return false
+		}
+		return hasBuiltinHeavyLikeExpr(ue.GetChild(), scalarIndexTypes)
+	case *planpb.Expr_UnaryRangeExpr:
+		ure := node.UnaryRangeExpr
+		col := ure.GetColumnInfo()
+		if ure == nil || col == nil || col.GetIsElementLevel() {
+			return false
+		}
+		if col.GetDataType() != schemapb.DataType_VarChar && col.GetDataType() != schemapb.DataType_String {
+			return false
+		}
+		switch ure.GetOp() {
+		case planpb.OpType_InnerMatch, planpb.OpType_PostfixMatch:
+		case planpb.OpType_Match:
+			if hasFixedLikePrefix(ure.GetValue().GetStringVal()) {
+				return false
+			}
+		default:
+			return false
+		}
+		if scalarIndexTypes != nil {
+			for _, idx := range scalarIndexTypes(col.GetFieldId()) {
+				up := strings.ToUpper(strings.TrimSpace(idx))
+				if up == "NGRAM" || up == "FMINDEX" {
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func hasFixedLikePrefix(pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	if pattern[0] == '\\' {
+		return len(pattern) > 1
+	}
+	return pattern[0] != '%' && pattern[0] != '_'
 }
 
 func clearExplicitHint(queryInfo *planpb.QueryInfo, params map[string]json.RawMessage) bool {
