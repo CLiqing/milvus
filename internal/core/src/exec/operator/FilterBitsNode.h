@@ -113,6 +113,10 @@ class PhyFilterBitsNode : public Operator {
     // Cache backend is the process-level ExprResCacheManager.
     bool enable_expr_cache_ = false;
     std::optional<ExprCacheSignature> expr_cache_key_;
+    RowVectorPtr pre_ready_output_{nullptr};
+    TargetBitmap probed_pre_bitset_;
+    TargetBitmap probed_pre_valid_bitset_;
+    int64_t probed_rows_{0};
 };
 }  // namespace exec
 }  // namespace milvus

@@ -61,6 +61,12 @@ type InFilterQueryHook interface {
 	DecideSegmentInFilter(input SegmentInFilterInput) bool
 }
 
+// InFilterProbeConfigHook is an optional extension returning serialized JSON
+// probe/sampling configuration from autoindex.params.search for C++ Segcore.
+type InFilterProbeConfigHook interface {
+	CurrentInFilterProbeConfigJSON() string
+}
+
 // SetQueryHook installs a compiled-in query hook. The QueryNode uses it and
 // ignores queryNode.soPath, with a warning, when both are configured. Call it
 // before milvus starts; a nil hook leaves the stock behavior in place. It is

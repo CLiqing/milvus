@@ -128,6 +128,98 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
     search_info.materialized_view_involved =
         query_info_proto.materialized_view_involved();
     auto& params = search_info.search_params_;
+    auto apply_probe_cfg = [&](const nlohmann::json& j,
+                               bool* out_enable_override) {
+        if (!j.is_object()) {
+            return;
+        }
+        auto& cfg = search_info.in_filter_probe_cfg_;
+        cfg.has_probe_cfg = true;
+        if (out_enable_override != nullptr && j.contains("enable") &&
+            j["enable"].is_boolean()) {
+            *out_enable_override = j["enable"].get<bool>();
+        }
+        if (j.contains("sample_mode") && j["sample_mode"].is_string()) {
+            const auto m = j["sample_mode"].get<std::string>();
+            if (m == "single_block") {
+                cfg.sample_mode = InFilterSampleMode::SingleBlock;
+            } else if (m == "multi_block") {
+                cfg.sample_mode = InFilterSampleMode::MultiBlock;
+            } else if (m == "seq_first_batch") {
+                cfg.sample_mode = InFilterSampleMode::SeqFirstBatch;
+            } else {
+                cfg.sample_mode = InFilterSampleMode::UniformStride;
+            }
+        }
+        if (j.contains("sample_rows") && j["sample_rows"].is_number_integer()) {
+            const auto r = j["sample_rows"].get<int64_t>();
+            if (r > 0) {
+                cfg.sample_rows =
+                    static_cast<int32_t>(std::min<int64_t>(r, 65536));
+            }
+        }
+        if (j.contains("sample_blocks") &&
+            j["sample_blocks"].is_number_integer()) {
+            const auto b = j["sample_blocks"].get<int64_t>();
+            if (b > 0) {
+                cfg.sample_blocks =
+                    static_cast<int32_t>(std::clamp<int64_t>(b, 1, 64));
+            }
+        }
+        if (j.contains("stride_jitter") && j["stride_jitter"].is_boolean()) {
+            cfg.stride_jitter = j["stride_jitter"].get<bool>();
+        }
+        if (j.contains("cold_window_guard") &&
+            j["cold_window_guard"].is_boolean()) {
+            cfg.cold_window_guard = j["cold_window_guard"].get<bool>();
+        }
+        if (j.contains("expr_cache_short_circuit") &&
+            j["expr_cache_short_circuit"].is_boolean()) {
+            cfg.expr_cache_short_circuit =
+                j["expr_cache_short_circuit"].get<bool>();
+        }
+        if (j.contains("ignore_heavy_leaf_gate") &&
+            j["ignore_heavy_leaf_gate"].is_boolean()) {
+            cfg.ignore_heavy_leaf_gate =
+                j["ignore_heavy_leaf_gate"].get<bool>();
+        }
+        if (j.contains("min_extrapolated_pre_us") &&
+            j["min_extrapolated_pre_us"].is_number()) {
+            cfg.min_extrapolated_pre_us =
+                std::max(0.0, j["min_extrapolated_pre_us"].get<double>());
+        }
+        if (j.contains("max_sample_eval_us") &&
+            j["max_sample_eval_us"].is_number()) {
+            cfg.max_sample_eval_us =
+                std::max(0.0, j["max_sample_eval_us"].get<double>());
+        }
+        if (j.contains("max_filter_ratio") &&
+            j["max_filter_ratio"].is_number()) {
+            cfg.max_filter_ratio_override = j["max_filter_ratio"].get<double>();
+        }
+        if (j.contains("disk_max_filter_ratio") &&
+            j["disk_max_filter_ratio"].is_number()) {
+            cfg.disk_max_filter_ratio_override =
+                j["disk_max_filter_ratio"].get<double>();
+        }
+        if (j.contains("topk_ratio_threshold") &&
+            j["topk_ratio_threshold"].is_number()) {
+            cfg.topk_ratio_threshold_override =
+                j["topk_ratio_threshold"].get<double>();
+        }
+        if (j.contains("log_every_n") && j["log_every_n"].is_number_integer()) {
+            cfg.log_every_n = static_cast<int32_t>(
+                std::max<int64_t>(0, j["log_every_n"].get<int64_t>()));
+        }
+        if (j.contains("shadow_audit") && j["shadow_audit"].is_boolean()) {
+            cfg.shadow_audit = j["shadow_audit"].get<bool>();
+        }
+        if (j.contains("jitter_seed") &&
+            j["jitter_seed"].is_number_unsigned()) {
+            cfg.jitter_seed = j["jitter_seed"].get<uint64_t>();
+        }
+    };
+
     bool auto_in_filter = false;
     int32_t configured_sample_rows = 24;
     if (params.contains("__auto_in_filter")) {
@@ -142,10 +234,47 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
                 params["__auto_in_filter_sample_rows"].get<int64_t>();
             if (sample_rows > 0) {
                 configured_sample_rows =
-                    static_cast<int32_t>(std::min<int64_t>(sample_rows, 4096));
+                    static_cast<int32_t>(std::min<int64_t>(sample_rows, 65536));
+                search_info.in_filter_probe_cfg_.sample_rows =
+                    configured_sample_rows;
             }
         }
         params.erase("__auto_in_filter_sample_rows");
+    }
+    if (params.contains("__auto_in_filter_cfg")) {
+        const auto& raw_cfg = params["__auto_in_filter_cfg"];
+        if (raw_cfg.is_object()) {
+            apply_probe_cfg(raw_cfg, nullptr);
+            configured_sample_rows =
+                search_info.in_filter_probe_cfg_.sample_rows;
+        } else if (raw_cfg.is_string()) {
+            auto parsed = nlohmann::json::parse(
+                raw_cfg.get<std::string>(), nullptr, false);
+            if (parsed.is_object()) {
+                apply_probe_cfg(parsed, nullptr);
+                configured_sample_rows =
+                    search_info.in_filter_probe_cfg_.sample_rows;
+            }
+        }
+        params.erase("__auto_in_filter_cfg");
+    }
+    if (params.contains("exp_in_cfg")) {
+        bool exp_enable = auto_in_filter;
+        const auto& raw_exp = params["exp_in_cfg"];
+        if (raw_exp.is_object()) {
+            apply_probe_cfg(raw_exp, &exp_enable);
+        } else if (raw_exp.is_string()) {
+            auto parsed = nlohmann::json::parse(
+                raw_exp.get<std::string>(), nullptr, false);
+            if (parsed.is_object()) {
+                apply_probe_cfg(parsed, &exp_enable);
+            }
+        }
+        if (exp_enable || search_info.in_filter_probe_cfg_.shadow_audit) {
+            auto_in_filter = true;
+        }
+        configured_sample_rows = search_info.in_filter_probe_cfg_.sample_rows;
+        params.erase("exp_in_cfg");
     }
     auto hint = query_info_proto.hints();
     if (hint.empty() && params.contains(HINTS) && params[HINTS].is_string()) {

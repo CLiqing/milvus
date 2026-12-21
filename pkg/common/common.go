@@ -396,6 +396,8 @@ const (
 
 	AutoInFilterKey           = "__auto_in_filter"
 	AutoInFilterSampleRowsKey = "__auto_in_filter_sample_rows"
+	AutoInFilterCfgKey        = "__auto_in_filter_cfg"
+	ExpInFilterCfgKey         = "exp_in_cfg"
 
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"

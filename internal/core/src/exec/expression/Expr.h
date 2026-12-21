@@ -824,6 +824,51 @@ class SegmentExpr : public Expr {
         return cold_windows;
     }
 
+    // Returns [row_begin, row_end) of a physical chunk for single_block
+    // contiguous sampling when backed by ChunkStorage.
+    std::optional<std::pair<int64_t, int64_t>>
+    GetSampleBlockWindow(bool prefer_warm, uint64_t block_seed) const {
+        if (!has_data_rows_at_init_ || segment_ == nullptr ||
+            !segment_->is_chunked()) {
+            return std::nullopt;
+        }
+        auto [col, _] = CaptureDataScanResources();
+        if (col == nullptr) {
+            return std::nullopt;
+        }
+        const auto* chunk_col = dynamic_cast<const ChunkStorage*>(col.get());
+        if (chunk_col == nullptr || chunk_col->num_chunks() <= 0) {
+            return std::nullopt;
+        }
+        const int64_t num_chunks = chunk_col->num_chunks();
+        if (prefer_warm) {
+            for (int64_t k = 0; k < num_chunks; ++k) {
+                const int64_t c =
+                    (static_cast<int64_t>(block_seed %
+                                          static_cast<uint64_t>(num_chunks)) +
+                     k) %
+                    num_chunks;
+                const int64_t sz = chunk_col->chunk_row_nums(c);
+                if (sz <= 0) {
+                    continue;
+                }
+                const int64_t start = chunk_col->GetNumRowsUntilChunk(c);
+                if (start < active_count_ && col->CellsLoaded(&start, 1)) {
+                    return std::make_pair(start,
+                                          std::min(start + sz, active_count_));
+                }
+            }
+        }
+        const int64_t c = static_cast<int64_t>(
+            block_seed % static_cast<uint64_t>(num_chunks));
+        const int64_t sz = chunk_col->chunk_row_nums(c);
+        const int64_t start = chunk_col->GetNumRowsUntilChunk(c);
+        if (sz > 0 && start < active_count_) {
+            return std::make_pair(start, std::min(start + sz, active_count_));
+        }
+        return std::nullopt;
+    }
+
     virtual bool
     IsNullOnlyOffsetLookup() const {
         return false;

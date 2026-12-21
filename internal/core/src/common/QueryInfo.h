@@ -38,6 +38,47 @@ namespace milvus {
 using SearchParamsJson = nlohmann::json;
 enum class StrictGroupStrategy { Original, PerGroup };
 
+enum class InFilterSampleMode : uint8_t {
+    UniformStride = 0,
+    SingleBlock = 1,
+    MultiBlock = 2,
+    SeqFirstBatch = 3,
+};
+
+inline const char*
+InFilterSampleModeName(InFilterSampleMode mode) noexcept {
+    switch (mode) {
+        case InFilterSampleMode::SingleBlock:
+            return "single_block";
+        case InFilterSampleMode::MultiBlock:
+            return "multi_block";
+        case InFilterSampleMode::SeqFirstBatch:
+            return "seq_first_batch";
+        case InFilterSampleMode::UniformStride:
+        default:
+            return "uniform_stride";
+    }
+}
+
+struct InFilterProbeConfig {
+    bool has_probe_cfg{false};
+    InFilterSampleMode sample_mode{InFilterSampleMode::UniformStride};
+    int32_t sample_rows{24};
+    int32_t sample_blocks{4};
+    bool stride_jitter{false};
+    bool cold_window_guard{true};
+    bool expr_cache_short_circuit{true};
+    bool ignore_heavy_leaf_gate{false};
+    double min_extrapolated_pre_us{0.0};
+    double max_sample_eval_us{0.0};
+    double max_filter_ratio_override{-1.0};
+    double disk_max_filter_ratio_override{-1.0};
+    double topk_ratio_threshold_override{-1.0};
+    int32_t log_every_n{0};
+    bool shadow_audit{false};
+    uint64_t jitter_seed{0};
+};
+
 struct SearchIteratorV2Info {
     std::string token = "";
     uint32_t batch_size = 0;
@@ -86,6 +127,7 @@ struct SearchInfo {
     bool iterative_filter_execution = false;
     bool in_filter_execution = false;
     int32_t auto_in_filter_sample_rows = 0;
+    InFilterProbeConfig in_filter_probe_cfg_{};
     std::optional<SearchIteratorV2Info> iterator_v2_info_ = std::nullopt;
     std::optional<std::string> json_path_;
     std::optional<milvus::DataType> json_type_;

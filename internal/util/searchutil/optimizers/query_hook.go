@@ -70,7 +70,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
 		}
 		var params map[string]any
-		autoInFilter, autoSampleRows, explicitInFilter := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
+		autoInFilter, autoSampleRows, autoCfgRaw, expCfgRaw, explicitInFilter := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
 		if explicitInFilter && queryInfo.GetHints() == "" {
 			queryInfo.Hints = inFilterHint
 		}
@@ -141,8 +141,8 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if params != nil {
 			queryInfo.SearchParams = params[common.SearchParamKey].(string)
 		}
-		if autoInFilter {
-			updatedSearchParams, err := setAutoInFilterFlag(queryInfo.GetSearchParams(), true, autoSampleRows)
+		if autoInFilter || len(expCfgRaw) > 0 {
+			updatedSearchParams, err := setAutoInFilterFlag(queryInfo.GetSearchParams(), autoInFilter, autoSampleRows, autoCfgRaw, expCfgRaw)
 			if err != nil {
 				return nil, err
 			}
@@ -153,7 +153,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if err != nil {
 			return nil, err
 		}
-		if useQueryHook || useKnowhereDefaults || changed || autoInFilter || explicitInFilter {
+		if useQueryHook || useKnowhereDefaults || changed || autoInFilter || len(expCfgRaw) > 0 || explicitInFilter {
 			serializedExprPlan, err := proto.Marshal(&plan)
 			if err != nil {
 				log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))

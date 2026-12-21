@@ -28,6 +28,18 @@
 
 namespace milvus::exec {
 
+struct OffsetSampleResult {
+    bool worker_admissible{false};
+    bool has_heavy_leaf{false};
+    bool cold_clamped{false};
+    int64_t sampled_rows{0};
+    int64_t sampled_blocks{0};
+    int64_t accepted_rows{0};
+    double sampled_ratio{-1.0};
+    double compile_us{0.0};
+    double probe_eval_us{0.0};
+};
+
 // Lives in the query context until the synchronous vector search has joined its tasks.
 class OffsetPredicate {
  public:
@@ -61,13 +73,20 @@ class OffsetPredicate {
     std::optional<double>
     SampleFilterRatio(int32_t requested_rows) const;
 
+    // Evaluates segment filter ratio under configurable sampling mode
+    // (uniform_stride, single_block, multi_block) with microsecond breakdown.
+    OffsetSampleResult
+    ProbeWithConfig(const InFilterProbeConfig& cfg,
+                    bool require_heavy_scan) const;
+
     void
     RethrowIfFailed() const;
 
  private:
     struct Worker;
     std::unique_ptr<Worker>
-    BuildValidatedWorker(bool require_heavy_scan) const;
+    BuildValidatedWorker(bool require_heavy_scan,
+                         bool* out_has_heavy_leaf = nullptr) const;
     void
     CaptureFailure() const noexcept;
 

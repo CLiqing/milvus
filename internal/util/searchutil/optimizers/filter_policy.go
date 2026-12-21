@@ -114,10 +114,18 @@ func ResolveSearchFilterStrategy(
 				Anns:              anns,
 			})
 		}
+		var probeCfgJSON string
+		if cfgHook, ok := policyHook.(extension.InFilterProbeConfigHook); ok {
+			probeCfgJSON = cfgHook.CurrentInFilterProbeConfigJSON()
+		}
+		expForceSkip := hasExpInFilterSkipTwoStage(params)
 		if useInFilter {
-			if err := applyAutoInFilterParams(params, true, sampleRows); err != nil {
+			if err := applyAutoInFilterParams(params, true, sampleRows, probeCfgJSON); err != nil {
 				return false, err
 			}
+			return true, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
+		}
+		if expForceSkip && !isRange && anns.GetPredicates() != nil {
 			return true, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
 		}
 		if hadInternal || hadExplicitHint {
@@ -126,11 +134,12 @@ func ResolveSearchFilterStrategy(
 		return false, nil
 	}
 
-	// autoFilterStrategy.enable == false (default): strictly follow explicit request hint.
-	useInFilter := explicitHint == inFilterHint && !isRange && anns.GetPredicates() != nil
+	// autoFilterStrategy.enable == false (default): strictly follow explicit request hint (or exp_in_cfg override).
+	expForceSkip := hasExpInFilterSkipTwoStage(params)
+	useInFilter := (explicitHint == inFilterHint || expForceSkip) && !isRange && anns.GetPredicates() != nil
 	if useInFilter {
 		needUpdate := hadInternal
-		if queryInfo.GetHints() != inFilterHint {
+		if explicitHint == inFilterHint && queryInfo.GetHints() != inFilterHint {
 			queryInfo.Hints = inFilterHint
 			needUpdate = true
 		}
@@ -171,28 +180,60 @@ func decodeSanitizedSearchParams(raw string) (map[string]json.RawMessage, bool, 
 	}
 	_, hadAuto := params[common.AutoInFilterKey]
 	_, hadSample := params[common.AutoInFilterSampleRowsKey]
+	_, hadCfg := params[common.AutoInFilterCfgKey]
 	delete(params, common.AutoInFilterKey)
 	delete(params, common.AutoInFilterSampleRowsKey)
-	return params, hadAuto || hadSample, nil
+	delete(params, common.AutoInFilterCfgKey)
+	return params, hadAuto || hadSample || hadCfg, nil
+}
+
+func hasExpInFilterSkipTwoStage(params map[string]json.RawMessage) bool {
+	raw, ok := params[common.ExpInFilterCfgKey]
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil {
+		var s string
+		if json.Unmarshal(raw, &s) != nil || json.Unmarshal([]byte(s), &obj) != nil {
+			return false
+		}
+	}
+	if en, ok := obj["enable"].(bool); ok && en {
+		return true
+	}
+	if sa, ok := obj["shadow_audit"].(bool); ok && sa {
+		return true
+	}
+	return false
 }
 
 // inspectInFilterSearchParams parses auto in-filter flags and explicit
 // in_filter hints in a single JSON unmarshal pass before queryHook.Run.
-func inspectInFilterSearchParams(queryInfo *planpb.QueryInfo, isSecondStageSearch bool) (autoInFilter bool, sampleRows int32, explicitInFilter bool) {
+func inspectInFilterSearchParams(queryInfo *planpb.QueryInfo, isSecondStageSearch bool) (
+	autoInFilter bool,
+	sampleRows int32,
+	autoCfgRaw json.RawMessage,
+	expCfgRaw json.RawMessage,
+	explicitInFilter bool,
+) {
 	if queryInfo == nil {
-		return false, 0, false
+		return false, 0, nil, nil, false
 	}
 	explicitInFilter = queryInfo.GetHints() == inFilterHint
 	raw := queryInfo.GetSearchParams()
 	if raw == "" {
-		return false, 0, explicitInFilter
+		return false, 0, nil, nil, explicitInFilter
 	}
 	var params map[string]json.RawMessage
 	if json.Unmarshal([]byte(raw), &params) != nil {
-		return false, 0, explicitInFilter
+		return false, 0, nil, nil, explicitInFilter
 	}
 	if !explicitInFilter && extractExplicitHint(queryInfo, params) == inFilterHint {
 		explicitInFilter = true
+	}
+	if rawExp, ok := params[common.ExpInFilterCfgKey]; ok && len(rawExp) > 0 {
+		expCfgRaw = append(json.RawMessage(nil), rawExp...)
 	}
 	if !isSecondStageSearch {
 		var enabled bool
@@ -201,18 +242,33 @@ func inspectInFilterSearchParams(queryInfo *planpb.QueryInfo, isSecondStageSearc
 			if rawRows, ok := params[common.AutoInFilterSampleRowsKey]; ok {
 				_ = json.Unmarshal(rawRows, &sampleRows)
 			}
+			if rawCfg, ok := params[common.AutoInFilterCfgKey]; ok && len(rawCfg) > 0 {
+				autoCfgRaw = append(json.RawMessage(nil), rawCfg...)
+			}
 		}
 	}
-	return autoInFilter, sampleRows, explicitInFilter
+	return autoInFilter, sampleRows, autoCfgRaw, expCfgRaw, explicitInFilter
 }
 
-func setAutoInFilterFlag(raw string, enabled bool, sampleRows int32) (string, error) {
+func setAutoInFilterFlag(
+	raw string,
+	enabled bool,
+	sampleRows int32,
+	autoCfgRaw json.RawMessage,
+	expCfgRaw json.RawMessage,
+) (string, error) {
 	params, _, err := decodeSanitizedSearchParams(raw)
 	if err != nil {
 		return "", err
 	}
-	if err := applyAutoInFilterParams(params, enabled, sampleRows); err != nil {
+	if err := applyAutoInFilterParams(params, enabled, sampleRows, ""); err != nil {
 		return "", err
+	}
+	if enabled && len(autoCfgRaw) > 0 {
+		params[common.AutoInFilterCfgKey] = autoCfgRaw
+	}
+	if len(expCfgRaw) > 0 {
+		params[common.ExpInFilterCfgKey] = expCfgRaw
 	}
 	encoded, err := json.Marshal(params)
 	if err != nil {
@@ -221,7 +277,7 @@ func setAutoInFilterFlag(raw string, enabled bool, sampleRows int32) (string, er
 	return string(encoded), nil
 }
 
-func applyAutoInFilterParams(params map[string]json.RawMessage, enabled bool, sampleRows int32) error {
+func applyAutoInFilterParams(params map[string]json.RawMessage, enabled bool, sampleRows int32, probeCfgJSON string) error {
 	if !enabled {
 		return nil
 	}
@@ -232,6 +288,9 @@ func applyAutoInFilterParams(params map[string]json.RawMessage, enabled bool, sa
 			return err
 		}
 		params[common.AutoInFilterSampleRowsKey] = encodedRows
+	}
+	if probeCfgJSON != "" && json.Valid([]byte(probeCfgJSON)) {
+		params[common.AutoInFilterCfgKey] = json.RawMessage(probeCfgJSON)
 	}
 	return nil
 }

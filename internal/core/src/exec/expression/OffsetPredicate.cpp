@@ -17,6 +17,7 @@
 #include "exec/expression/OffsetPredicate.h"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -25,6 +26,45 @@
 
 namespace milvus::exec {
 namespace {
+uint64_t
+SplitMix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+void
+FindPrimaryBlockWindow(Expr* expr,
+                       bool prefer_warm,
+                       uint64_t block_seed,
+                       std::optional<std::pair<int64_t, int64_t>>* out) {
+    if (expr == nullptr || out == nullptr || out->has_value()) {
+        return;
+    }
+    if (const auto* seg_expr = dynamic_cast<const SegmentExpr*>(expr);
+        seg_expr != nullptr) {
+        if (seg_expr->IsHeavyScanForInFilter()) {
+            *out = seg_expr->GetSampleBlockWindow(prefer_warm, block_seed);
+            if (out->has_value()) {
+                return;
+            }
+        }
+    }
+    for (const auto& child : expr->GetInputsRef()) {
+        FindPrimaryBlockWindow(child.get(), prefer_warm, block_seed, out);
+        if (out->has_value()) {
+            return;
+        }
+    }
+    if (!out->has_value()) {
+        if (const auto* seg_expr = dynamic_cast<const SegmentExpr*>(expr);
+            seg_expr != nullptr) {
+            *out = seg_expr->GetSampleBlockWindow(prefer_warm, block_seed);
+        }
+    }
+}
+
 void
 BindOffsetInputRecursive(Expr* expr) {
     if (expr == nullptr) {
@@ -222,7 +262,11 @@ OffsetPredicate::OffsetPredicate(expr::TypedExprPtr predicate,
 OffsetPredicate::~OffsetPredicate() = default;
 
 std::unique_ptr<OffsetPredicate::Worker>
-OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
+OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan,
+                                      bool* out_has_heavy_leaf) const {
+    if (out_has_heavy_leaf != nullptr) {
+        *out_has_heavy_leaf = false;
+    }
     if (query_ == nullptr) {
         return nullptr;
     }
@@ -239,6 +283,9 @@ OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
     bool has_heavy_leaf = false;
     if (!InspectOffsetPredicateTree(worker->root.get(), &has_heavy_leaf)) {
         return nullptr;
+    }
+    if (out_has_heavy_leaf != nullptr) {
+        *out_has_heavy_leaf = has_heavy_leaf;
     }
     if (require_heavy_scan && !has_heavy_leaf) {
         return nullptr;
@@ -287,10 +334,12 @@ OffsetPredicate::PrepareForAutoSampling() const {
     return true;
 }
 
-std::optional<double>
-OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
-    if (requested_rows <= 0 || query_ == nullptr) {
-        return std::nullopt;
+OffsetSampleResult
+OffsetPredicate::ProbeWithConfig(const InFilterProbeConfig& cfg,
+                                 bool require_heavy_scan) const {
+    OffsetSampleResult res;
+    if (cfg.sample_rows <= 0 || query_ == nullptr) {
+        return res;
     }
     checkCancellation(query_);
     std::unique_ptr<Worker> worker;
@@ -298,50 +347,155 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
         std::lock_guard lock(mutex_);
         worker = std::move(prebuilt_worker_);
     }
-    if (worker == nullptr) {
-        worker = BuildValidatedWorker(/*require_heavy_scan=*/true);
+    if (worker != nullptr) {
+        res.has_heavy_leaf = true;
+    } else {
+        const auto t0 = std::chrono::steady_clock::now();
+        worker = BuildValidatedWorker(require_heavy_scan, &res.has_heavy_leaf);
+        res.compile_us = std::chrono::duration<double, std::micro>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
     }
     if (worker == nullptr) {
-        return std::nullopt;
+        return res;
     }
+    res.worker_admissible = true;
 
     const auto active = query_->get_active_count();
-    constexpr int64_t kMaxSampleRows = 4096;
+    const auto* segment = query_->get_segment();
+    const uint64_t base_seed =
+        cfg.jitter_seed != 0
+            ? cfg.jitter_seed
+            : static_cast<uint64_t>(
+                  segment != nullptr ? segment->get_segment_id() : active);
+    constexpr int64_t kMaxSampleRows = 65536;
     const auto count = std::min<int64_t>(
-        std::clamp<int64_t>(requested_rows, 1, kMaxSampleRows), active);
-    worker->offsets.resize(static_cast<size_t>(count));
+        std::clamp<int64_t>(cfg.sample_rows, 1, kMaxSampleRows), active);
+
+    worker->offsets.clear();
     if (count == active) {
+        worker->offsets.resize(static_cast<size_t>(active));
         std::iota(worker->offsets.begin(), worker->offsets.end(), int32_t{0});
+        res.sampled_blocks = 1;
+    } else if (cfg.sample_mode == InFilterSampleMode::SingleBlock) {
+        const uint64_t block_choice =
+            cfg.stride_jitter ? SplitMix64(base_seed) : uint64_t{0};
+        std::optional<std::pair<int64_t, int64_t>> win;
+        FindPrimaryBlockWindow(
+            worker->root.get(), cfg.cold_window_guard, block_choice, &win);
+        int64_t b_start = 0;
+        int64_t b_end = active;
+        if (win.has_value() && win->second > win->first) {
+            b_start = win->first;
+            b_end = win->second;
+        } else if (cfg.stride_jitter && active > count) {
+            b_start =
+                static_cast<int64_t>(SplitMix64(base_seed ^ 0x55aaULL) %
+                                     static_cast<uint64_t>(active - count + 1));
+            b_end = b_start + count;
+        }
+        const int64_t take = std::min<int64_t>(count, b_end - b_start);
+        worker->offsets.resize(static_cast<size_t>(take));
+        std::iota(worker->offsets.begin(),
+                  worker->offsets.end(),
+                  static_cast<int32_t>(b_start));
+        res.sampled_blocks = 1;
+    } else if (cfg.sample_mode == InFilterSampleMode::MultiBlock) {
+        const int64_t blocks = std::min<int64_t>(
+            std::clamp<int64_t>(cfg.sample_blocks, 1, 64), count);
+        const int64_t per_block = std::max<int64_t>(1, count / blocks);
+        worker->offsets.reserve(static_cast<size_t>(blocks * per_block));
+        std::vector<int64_t> probe_offsets;
+        probe_offsets.reserve(static_cast<size_t>(blocks));
+        for (int64_t b = 0; b < blocks; ++b) {
+            const int64_t s_lo = (b * active) / blocks;
+            const int64_t s_hi =
+                std::max(s_lo + 1, ((b + 1) * active) / blocks);
+            const int64_t s_len = s_hi - s_lo;
+            const int64_t take = std::min<int64_t>(per_block, s_len);
+            int64_t start = s_lo + (s_len - take) / 2;
+            if (cfg.stride_jitter && s_len > take) {
+                start = s_lo +
+                        static_cast<int64_t>(
+                            SplitMix64(base_seed + static_cast<uint64_t>(b)) %
+                            static_cast<uint64_t>(s_len - take + 1));
+            }
+            probe_offsets.push_back(start);
+            for (int64_t j = 0; j < take; ++j) {
+                worker->offsets.push_back(static_cast<int32_t>(start + j));
+            }
+        }
+        res.sampled_blocks = blocks;
+        if (cfg.cold_window_guard) {
+            std::vector<std::pair<int64_t, int64_t>> cold_windows;
+            CollectColdSamplingWindows(
+                worker->root.get(),
+                probe_offsets.data(),
+                static_cast<int64_t>(probe_offsets.size()),
+                &cold_windows);
+            if (!cold_windows.empty()) {
+                res.cold_clamped = true;
+                worker->offsets.clear();
+                res.sampled_blocks = static_cast<int64_t>(cold_windows.size());
+                const int64_t per_win = std::max<int64_t>(
+                    1, count / static_cast<int64_t>(cold_windows.size()));
+                for (const auto& [wb, we] : cold_windows) {
+                    const int64_t take = std::min<int64_t>(
+                        per_win, std::max<int64_t>(0, we - wb));
+                    for (int64_t j = 0; j < take; ++j) {
+                        worker->offsets.push_back(static_cast<int32_t>(wb + j));
+                    }
+                }
+            }
+        }
     } else {
+        // UniformStride
+        worker->offsets.resize(static_cast<size_t>(count));
         std::vector<int64_t> probe_offsets(static_cast<size_t>(count));
         for (int64_t i = 0; i < count; ++i) {
-            const int64_t off = (i * active + active / (2 * count)) / count;
+            int64_t off = (i * active + active / (2 * count)) / count;
+            if (cfg.stride_jitter) {
+                const int64_t lo = (i * active) / count;
+                const int64_t hi = std::max(lo + 1, ((i + 1) * active) / count);
+                off =
+                    lo + static_cast<int64_t>(
+                             SplitMix64(base_seed + static_cast<uint64_t>(i)) %
+                             static_cast<uint64_t>(hi - lo));
+            }
             worker->offsets[static_cast<size_t>(i)] = static_cast<int32_t>(off);
             probe_offsets[static_cast<size_t>(i)] = off;
         }
-        std::vector<std::pair<int64_t, int64_t>> cold_windows;
-        CollectColdSamplingWindows(
-            worker->root.get(), probe_offsets.data(), count, &cold_windows);
-        if (!cold_windows.empty()) {
-            int64_t window_rows = 0;
-            for (const auto& [b, e] : cold_windows) {
-                window_rows += std::max<int64_t>(0, e - b);
-            }
-            if (window_rows > 0) {
-                worker->offsets.clear();
-                const int64_t capped = std::min<int64_t>(count, window_rows);
-                worker->offsets.reserve(static_cast<size_t>(capped));
-                for (int64_t i = 0; i < capped; ++i) {
-                    int64_t virt =
-                        (i * window_rows + window_rows / (2 * capped)) / capped;
-                    for (const auto& [b, e] : cold_windows) {
-                        const int64_t len = std::max<int64_t>(0, e - b);
-                        if (virt < len) {
-                            worker->offsets.push_back(
-                                static_cast<int32_t>(b + virt));
-                            break;
+        res.sampled_blocks = count;
+        if (cfg.cold_window_guard) {
+            std::vector<std::pair<int64_t, int64_t>> cold_windows;
+            CollectColdSamplingWindows(
+                worker->root.get(), probe_offsets.data(), count, &cold_windows);
+            if (!cold_windows.empty()) {
+                int64_t window_rows = 0;
+                for (const auto& [b, e] : cold_windows) {
+                    window_rows += std::max<int64_t>(0, e - b);
+                }
+                if (window_rows > 0) {
+                    res.cold_clamped = true;
+                    res.sampled_blocks =
+                        static_cast<int64_t>(cold_windows.size());
+                    worker->offsets.clear();
+                    const int64_t capped =
+                        std::min<int64_t>(count, window_rows);
+                    worker->offsets.reserve(static_cast<size_t>(capped));
+                    for (int64_t i = 0; i < capped; ++i) {
+                        int64_t virt =
+                            (i * window_rows + window_rows / (2 * capped)) /
+                            capped;
+                        for (const auto& [b, e] : cold_windows) {
+                            const int64_t len = std::max<int64_t>(0, e - b);
+                            if (virt < len) {
+                                worker->offsets.push_back(
+                                    static_cast<int32_t>(b + virt));
+                                break;
+                            }
+                            virt -= len;
                         }
-                        virt -= len;
                     }
                 }
             }
@@ -350,8 +504,9 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
 
     const auto eval_count = static_cast<int64_t>(worker->offsets.size());
     if (eval_count <= 0) {
-        return std::nullopt;
+        return res;
     }
+    const auto t_eval0 = std::chrono::steady_clock::now();
     EvalCtx eval(&worker->ctx, &worker->offsets);
     VectorPtr result;
     worker->root->Eval(eval, result);
@@ -367,7 +522,12 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
             ++accepted;
         }
     }
-    const double ratio =
+    res.probe_eval_us = std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - t_eval0)
+                            .count();
+    res.sampled_rows = eval_count;
+    res.accepted_rows = accepted;
+    res.sampled_ratio =
         1.0 - static_cast<double>(accepted) / static_cast<double>(eval_count);
     {
         std::lock_guard lock(mutex_);
@@ -375,7 +535,23 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
             prebuilt_worker_ = std::move(worker);
         }
     }
-    return ratio;
+    return res;
+}
+
+std::optional<double>
+OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
+    if (requested_rows <= 0 || query_ == nullptr) {
+        return std::nullopt;
+    }
+    InFilterProbeConfig cfg;
+    cfg.sample_mode = InFilterSampleMode::UniformStride;
+    cfg.sample_rows = std::min<int32_t>(requested_rows, 4096);
+    cfg.cold_window_guard = true;
+    const auto res = ProbeWithConfig(cfg, /*require_heavy_scan=*/true);
+    if (!res.worker_admissible || res.sampled_rows <= 0) {
+        return std::nullopt;
+    }
+    return res.sampled_ratio;
 }
 
 void
