@@ -16,9 +16,12 @@
 
 #include <arrow/builder.h>
 #include <folly/CancellationToken.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 #include <cstdint>
 #include <limits>
@@ -31,6 +34,7 @@
 #include "common/Consts.h"
 #include "common/OpContext.h"
 #include "common/Schema.h"
+#include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "exec/Driver.h"
@@ -43,6 +47,8 @@
 #include "knowhere/comp/index_param.h"
 #include "monitor/Monitor.h"
 #include "monitor/monitor_c.h"
+#include "opentelemetry/sdk/trace/tracer_provider.h"
+#include "opentelemetry/trace/provider.h"
 #include "pb/plan.pb.h"
 #include "pb/segcore.pb.h"
 #include "mmap/ChunkedColumn.h"
@@ -562,9 +568,6 @@ TEST(OffsetPredicateTest,
     auto segment = CreateSealedSegment(schema);
     auto vec_col = raw.get_col<float>(vec_fid);
     LoadTestVectorHnsw(segment.get(), vec_fid, vec_col.data(), kRows, kDim);
-    const bool refine_capable = segment->IsIndexRefineEnabled(nullptr, vec_fid);
-    const bool in_filter_supported = segment->SupportsFilterStrategy(
-        nullptr, vec_fid, knowhere::FilterStrategy::In);
 
     auto inv_idx = milvus::BuildTestScalarIndex<std::string>(
         index::families::kInverted, kRows, texts.data());
@@ -579,6 +582,9 @@ TEST(OffsetPredicateTest,
     LoadGeneratedDataIntoSegment(
         raw, segment.get(), /*with_mmap=*/false, {inv_fid.get()});
     ASSERT_FALSE(segment->HasFieldData(inv_fid));
+    const bool refine_capable = segment->IsIndexRefineEnabled(nullptr, vec_fid);
+    const bool in_filter_supported = segment->SupportsFilterStrategy(
+        nullptr, vec_fid, knowhere::FilterStrategy::In);
 
     // Delete 2 matching rows via MVCC to verify deleted-row parity
     auto pks = raw.get_col<int64_t>(pk_fid);
@@ -760,6 +766,68 @@ TEST(OffsetPredicateTest,
         metrics_text.find(
             R"(internal_core_search_filter_strategy_total{strategy="in_filter"})"),
         std::string::npos);
+
+    {
+        auto prev_provider =
+            opentelemetry::trace::Provider::GetTracerProvider();
+        auto prev_root = tracer::GetRootSpan();
+        const bool prev_trace_enabled = tracer::IsTraceEnabled();
+        auto restore_trace = folly::makeGuard([&]() {
+            tracer::TraceConfig restore_cfg{};
+            restore_cfg.exporter = prev_trace_enabled ? "stdout" : "noop";
+            tracer::initTelemetry(restore_cfg);
+            opentelemetry::trace::Provider::SetTracerProvider(prev_provider);
+            tracer::SetRootSpan(prev_root);
+        });
+        tracer::SetRootSpan(nullptr);
+        tracer::TraceConfig trace_cfg{};
+        trace_cfg.exporter = "stdout";
+        trace_cfg.sampleFraction = 1.0;
+        tracer::initTelemetry(trace_cfg);
+
+        auto capture_search_trace = [&](const Plan* plan) {
+            testing::internal::CaptureStdout();
+            auto guard = folly::makeGuard(
+                [] { testing::internal::GetCapturedStdout(); });
+            segment->Search(plan, ph.get(), MAX_TIMESTAMP);
+            auto provider = opentelemetry::trace::Provider::GetTracerProvider();
+            if (auto* sdk =
+                    dynamic_cast<opentelemetry::sdk::trace::TracerProvider*>(
+                        provider.get())) {
+                EXPECT_TRUE(sdk->ForceFlush());
+            }
+            auto text = testing::internal::GetCapturedStdout();
+            guard.dismiss();
+            text.erase(
+                std::remove_if(text.begin(),
+                               text.end(),
+                               [](unsigned char c) { return std::isspace(c); }),
+                text.end());
+            return text;
+        };
+
+        const auto seg_tag =
+            "segment_id:" + std::to_string(segment->get_segment_id());
+        const auto explicit_trace = capture_search_trace(explicit_plan.get());
+        EXPECT_NE(explicit_trace.find("PhyVectorSearchNode::Execute"),
+                  std::string::npos);
+        EXPECT_NE(explicit_trace.find(seg_tag), std::string::npos);
+        EXPECT_NE(explicit_trace.find("topk:" + std::to_string(kTopK)),
+                  std::string::npos);
+        EXPECT_NE(explicit_trace.find("result_count:" + std::to_string(kTopK)),
+                  std::string::npos);
+        if (in_filter_supported) {
+            EXPECT_EQ(explicit_trace.find("PhyFilterBitsNode::Execute"),
+                      std::string::npos);
+            EXPECT_NE(explicit_trace.find("filter_strategy:in_filter"),
+                      std::string::npos);
+        } else {
+            EXPECT_NE(explicit_trace.find("PhyFilterBitsNode::Execute"),
+                      std::string::npos);
+            EXPECT_NE(explicit_trace.find("filter_strategy:pre_fallback"),
+                      std::string::npos);
+        }
+    }
 }
 
 namespace {

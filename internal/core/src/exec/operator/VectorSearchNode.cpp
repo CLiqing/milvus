@@ -80,7 +80,7 @@ PhyVectorSearchNode::PhyVectorSearchNode(
     // concurrent insert can publish rows between this point and the kernel's
     // read, and those rows are neither acknowledged nor visible to this query.
     // Sealed indexes are immutable and keep their empty-bitset fast path.
-    if (segment_->type() == SegmentType::Growing) {
+    if (segment_ != nullptr && segment_->type() == SegmentType::Growing) {
         search_info_.active_count_ = active_count_;
     }
 }
@@ -109,6 +109,9 @@ PhyVectorSearchNode::GetOutput() {
     WaitPrefetch();
     span.SetAttribute("search_type", search_info_.metric_type_);
     span.SetAttribute("topk", search_info_.topk_);
+    if (segment_ != nullptr) {
+        span.SetAttribute("segment_id", segment_->get_segment_id());
+    }
     const auto& predicate = query_context_->offset_predicate;
     const bool is_iterative_filter =
         search_info_.iterative_filter_execution && !search_info_.has_group_by();
@@ -194,6 +197,7 @@ PhyVectorSearchNode::GetOutput() {
 
             query_context_->set_active_element_count(element_bitset.size());
             if (element_bitset.empty()) {
+                span.SetAttribute("result_count", 0);
                 query_context_->set_search_result(
                     empty_search_result(num_queries, ph.element_level_));
                 return input_;
@@ -210,6 +214,7 @@ PhyVectorSearchNode::GetOutput() {
         TargetBitmapView view(col_input->GetRawData(), col_input->size());
 
         if (view.all()) {
+            span.SetAttribute("result_count", 0);
             auto search_result = empty_search_result(num_queries);
             search_result.total_data_cnt_ = data_cnt;
             search_result.element_level_ = ph.element_level_;
