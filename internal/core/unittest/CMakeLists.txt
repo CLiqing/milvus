@@ -216,3 +216,24 @@ target_link_options(test_json_uint64 PRIVATE "-L${PLANPARSER_LIB_DIR}")
 target_link_libraries(test_json_uint64 milvus-planparser-cpp)
 set_target_properties(test_json_uint64 PROPERTIES BUILD_RPATH "${PLANPARSER_LIB_DIR}" INSTALL_RPATH "${PLANPARSER_LIB_DIR}")
 install(TARGETS test_json_uint64 DESTINATION unittest)
+
+add_executable(sparse_overhead_bench
+        SparseOverheadBench.cpp
+        init_gtest.cpp
+)
+target_link_libraries(sparse_overhead_bench
+        GTest::gtest
+        GTest::gmock
+        milvus_core
+        milvus_conan_deps
+        knowhere
+        milvus-storage
+        AWS::aws-crt-cpp
+)
+target_link_options(sparse_overhead_bench PRIVATE "-L${PLANPARSER_LIB_DIR}")
+target_link_libraries(sparse_overhead_bench milvus-planparser-cpp)
+set_target_properties(sparse_overhead_bench PROPERTIES
+        BUILD_RPATH "${PLANPARSER_LIB_DIR}"
+        INSTALL_RPATH "${PLANPARSER_LIB_DIR}"
+)
+install(TARGETS sparse_overhead_bench DESTINATION unittest)

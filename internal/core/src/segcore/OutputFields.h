@@ -95,12 +95,12 @@ FetchOutputFields(const std::vector<FieldId>& field_ids,
         [segment_id, op_ctx, fetch_field](FieldId field_id) mutable {
             milvus::OpContext field_ctx;
             field_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+                milvus::LoadSchedulingPriority::High;
             if (op_ctx != nullptr) {
                 field_ctx.cancellation_token = op_ctx->cancellation_token;
                 field_ctx.runtime_load_priority =
                     op_ctx->runtime_load_priority.value_or(
-                        milvus::proto::common::LoadPriority::HIGH);
+                        milvus::LoadSchedulingPriority::High);
                 field_ctx.coload_fields = op_ctx->coload_fields;
                 field_ctx.pinned_segment_state = op_ctx->pinned_segment_state;
                 field_ctx.pinned_state_owner = op_ctx->pinned_state_owner;

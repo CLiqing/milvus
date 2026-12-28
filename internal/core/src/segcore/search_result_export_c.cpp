@@ -641,7 +641,7 @@ BuildSearchResultFullBatch(CSearchResult c_search_result,
         auto size = search_result->seg_offsets_.size();
         milvus::OpContext op_ctx(cancel_token);
         op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+            milvus::LoadSchedulingPriority::High;
         for (int64_t i = 0; i < num_extra_fields; i++) {
             milvus::futures::throwIfCancelled(cancel_token);
             auto field_id = milvus::FieldId(extra_field_ids[i]);
@@ -1298,7 +1298,7 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
                     materialized.search_result->read_snapshot_;
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
+                    milvus::LoadSchedulingPriority::High;
                 segment->FillTargetEntry(plan, output, &op_ctx);
                 materialized.fields = std::move(output.output_fields_data_);
                 materialized.scanned_remote_bytes =
@@ -1431,7 +1431,7 @@ FillFieldsOrderedAsArrowRecordBatchImpl(
                 }
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
+                    milvus::LoadSchedulingPriority::High;
                 auto fetched_fields = milvus::segcore::FetchOutputFields(
                     requested_field_ids,
                     segment->get_segment_id(),
@@ -1587,7 +1587,7 @@ PrepareSearchResultsForExportImpl(
 
         milvus::OpContext op_ctx(cancel_token);
         op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+            milvus::LoadSchedulingPriority::High;
         milvus::segcore::ReduceHelper helper(search_results,
                                              plan,
                                              placeholder_group,

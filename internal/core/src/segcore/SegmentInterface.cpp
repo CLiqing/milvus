@@ -139,12 +139,12 @@ SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
     // segments would make each segment's search_storage_cost_ accumulate
     // every prior segment's bytes.
     milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    local_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     if (op_ctx != nullptr) {
         local_ctx.cancellation_token = op_ctx->cancellation_token;
         local_ctx.runtime_load_priority =
             op_ctx->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
+                milvus::LoadSchedulingPriority::High);
     }
     auto field_data = bulk_subscript(
         &local_ctx, pk_field_id, results.seg_offsets_.data(), size);
@@ -324,7 +324,7 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
     // take()/Arrow-convert path can short-circuit on abort.
     milvus::OpContext fte_op_ctx;
     fte_op_ctx.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+        milvus::LoadSchedulingPriority::High;
     fte_op_ctx.cancellation_token = cancel_token;
     // Size estimation is complete. Field reads use their own protection.
     lck.unlock();
@@ -738,7 +738,7 @@ SegmentInternalInterface::Retrieve(
     // path so RetrieveByOffsets on external fields can short-circuit.
     milvus::OpContext fte_op_ctx;
     fte_op_ctx.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+        milvus::LoadSchedulingPriority::High;
     fte_op_ctx.cancellation_token = cancel_token;
     FillTargetEntry(
         trace_ctx, Plan, results, offsets, size, false, false, &fte_op_ctx);

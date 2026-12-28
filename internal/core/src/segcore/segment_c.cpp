@@ -484,7 +484,7 @@ AsyncSearch(CTraceContext c_trace,
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+                milvus::LoadSchedulingPriority::High;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
             ValidateSegmentSchemaCompatibility(segment, plan->schema_);
@@ -595,7 +595,7 @@ AsyncRetrieve(CTraceContext c_trace,
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+                milvus::LoadSchedulingPriority::High;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
             ValidateSegmentSchemaCompatibility(segment, plan->schema_);
@@ -646,7 +646,7 @@ AsyncRetrieveByOffsets(CTraceContext c_trace,
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+                milvus::LoadSchedulingPriority::High;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
             ValidateSegmentSchemaCompatibility(segment, plan->schema_);

@@ -158,7 +158,7 @@ TextMatchIndexTranslator::get_cells(
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
     auto config = config_;
     if (ctx != nullptr && ctx->runtime_load_priority.has_value()) {
-        config[milvus::LOAD_PRIORITY] = *ctx->runtime_load_priority;
+        config[milvus::LOAD_PRIORITY] = *ctx->runtime_load_priority == milvus::LoadSchedulingPriority::Low ? milvus::proto::common::LoadPriority::LOW : milvus::proto::common::LoadPriority::HIGH;
     }
 
     // Check for cancellation before loading text match index

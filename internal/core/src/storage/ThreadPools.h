@@ -51,10 +51,12 @@ PriorityForLoad(const std::string& priority_str) {
 inline milvus::proto::common::LoadPriority
 ResolveLoadPriority(const milvus::OpContext* ctx,
                     milvus::proto::common::LoadPriority configured_priority) {
-    return ctx == nullptr
-               ? configured_priority
-               : static_cast<milvus::proto::common::LoadPriority>(
-                     ctx->runtime_load_priority.value_or(configured_priority));
+    if (ctx == nullptr || !ctx->runtime_load_priority.has_value()) {
+        return configured_priority;
+    }
+    return *ctx->runtime_load_priority == milvus::LoadSchedulingPriority::Low
+               ? milvus::proto::common::LoadPriority::LOW
+               : milvus::proto::common::LoadPriority::HIGH;
 }
 
 class ThreadPools {
