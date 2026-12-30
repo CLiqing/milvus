@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -194,7 +195,12 @@ type MetaTable struct {
 	// entry. Writers update it under ddLock; CollectionSource reads it
 	// without ddLock.
 	collViews typeutil.ConcurrentMap[typeutil.UniqueID, *metacache.CollectionInfo]
-	collHooks metacache.CollectionHooks
+
+	// Only unavailable restore targets need explicit membership in a batch
+	// snapshot barrier. Their local completion order can differ across replicas.
+	unpublishedRestores  typeutil.ConcurrentMap[int64, struct{}]
+	restorePublicationMu sync.RWMutex
+	collHooks            metacache.CollectionHooks
 	// dbViews does the same for dbName2Meta.
 	dbViews typeutil.ConcurrentMap[string, *metacache.DatabaseInfo]
 
@@ -209,8 +215,9 @@ type MetaTable struct {
 
 	generalCnt int // sum of product of partition number and shard number
 	// Admission counts include Created, Restoring and RestoreFailed collections, independently of public visibility.
-	availableCollectionCount     int
-	availableCollectionCountByDB map[int64]int
+	availableCollectionCount       int
+	availableCollectionCountAtomic atomic.Int64
+	availableCollectionCountByDB   map[int64]int
 
 	// collections *collectionDb
 	names   *nameDb
@@ -246,6 +253,7 @@ func (mt *MetaTable) reload() error {
 	mt.collID2Meta = make(map[UniqueID]*model.Collection)
 	for _, id := range mt.collViews.Keys() {
 		mt.collViews.Remove(id)
+		mt.unpublishedRestores.Remove(id)
 	}
 	for _, name := range mt.dbViews.Keys() {
 		mt.dbViews.Remove(name)
@@ -708,6 +716,11 @@ func (mt *MetaTable) CompleteRestoreCollection(ctx context.Context, collectionID
 			mt.collHooks.NotifyAdded(collectionID)
 		}
 	}()
+	// ForcePromote holds the cluster admission lock while draining earlier
+	// DDL that can be waiting for this restore. Release both local locks
+	// before running the notification hooks.
+	mt.restorePublicationMu.RLock()
+	defer mt.restorePublicationMu.RUnlock()
 	mt.ddLock.Lock()
 	defer mt.ddLock.Unlock()
 	coll := mt.collID2Meta[collectionID]
@@ -761,6 +774,15 @@ func (mt *MetaTable) FailRestoreCollection(ctx context.Context, collectionID Uni
 func (mt *MetaTable) setRestoreStateLocked(ctx context.Context, coll *model.Collection, state pb.CollectionState) error {
 	clone := coll.ShallowClone()
 	clone.State = state
+	if state == pb.CollectionState_CollectionCreated && mt.tsoAllocator != nil {
+		ts, err := mt.tsoAllocator.GenerateTSO(1)
+		if err != nil {
+			return err
+		}
+		if ts > clone.RestoreCompletedTs {
+			clone.RestoreCompletedTs = ts
+		}
+	}
 	ctx = contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
 	if err := mt.catalog.AlterCollection(ctx, coll, clone, metastore.MODIFY, clone.UpdateTimestamp, false); err != nil {
 		return err
@@ -921,7 +943,13 @@ func (mt *MetaTable) removeAllNamesIfMatchedInternal(ctx context.Context, dbName
 // writing.
 func (mt *MetaTable) setCollectionLocked(coll *model.Collection) {
 	mt.collID2Meta[coll.CollectionID] = coll
-	mt.collViews.Insert(coll.CollectionID, mt.buildCollectionViewLocked(coll))
+	view := mt.buildCollectionViewLocked(coll)
+	mt.collViews.Insert(coll.CollectionID, view)
+	if view.IsRestoring() || view.IsRestoreFailed() {
+		mt.unpublishedRestores.Insert(coll.CollectionID, struct{}{})
+	} else {
+		mt.unpublishedRestores.Remove(coll.CollectionID)
+	}
 	mt.invalidateQuotaMetadataLocked(coll.CollectionID)
 }
 
@@ -957,6 +985,7 @@ func (mt *MetaTable) deleteDatabaseLocked(dbName string) {
 func (mt *MetaTable) deleteCollectionLocked(collectionID UniqueID) {
 	delete(mt.collID2Meta, collectionID)
 	mt.collViews.Remove(collectionID)
+	mt.unpublishedRestores.Remove(collectionID)
 	mt.invalidateQuotaMetadataLocked(collectionID)
 }
 
@@ -2075,6 +2104,7 @@ func normalizeCollectionDBID(dbID int64) int64 {
 
 func (mt *MetaTable) rebuildAvailableCollectionCountLocked() {
 	mt.availableCollectionCount = 0
+	mt.availableCollectionCountAtomic.Store(0)
 	mt.availableCollectionCountByDB = make(map[int64]int, len(mt.dbName2Meta))
 	for _, db := range mt.dbName2Meta {
 		mt.availableCollectionCountByDB[db.ID] = 0
@@ -2094,6 +2124,7 @@ func (mt *MetaTable) increaseAvailableCollectionCountLocked(dbID int64) {
 	dbID = normalizeCollectionDBID(dbID)
 	mt.availableCollectionCountByDB[dbID]++
 	mt.availableCollectionCount++
+	mt.availableCollectionCountAtomic.Store(int64(mt.availableCollectionCount))
 }
 
 func (mt *MetaTable) decreaseAvailableCollectionCountLocked(dbID int64) {
@@ -2102,6 +2133,7 @@ func (mt *MetaTable) decreaseAvailableCollectionCountLocked(dbID int64) {
 		mt.availableCollectionCountByDB[dbID]--
 		if mt.availableCollectionCount > 0 {
 			mt.availableCollectionCount--
+			mt.availableCollectionCountAtomic.Store(int64(mt.availableCollectionCount))
 		}
 	}
 }
